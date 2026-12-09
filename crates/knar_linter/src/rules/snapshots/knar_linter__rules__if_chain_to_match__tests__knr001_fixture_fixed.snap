@@ -1253,3 +1253,23 @@ def bracket_continuation_at_column_zero(status):
         return "two"
     else:
         return "other"
+
+
+def isinstance_then_equality(status):
+    # ok: mixes isinstance and comparison arms
+    if isinstance(status, int):
+        return "int"
+    elif status == "a":
+        return "a"
+    elif status == "b":
+        return "b"
+
+
+def isinstance_arms_then_is_none(status):
+    # ok: mixes isinstance and comparison arms
+    if isinstance(status, int):
+        return "int"
+    elif isinstance(status, str):
+        return "str"
+    elif status is None:
+        return "none"

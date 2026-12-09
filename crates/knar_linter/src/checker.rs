@@ -7,6 +7,7 @@ use knar_python::trivia::CommentRanges;
 
 use crate::registry::Rule;
 use crate::rules::if_chain_to_match;
+use crate::rules::isinstance_chain::{self, ModuleBindings};
 
 /// What a walk found and how much it walked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -21,6 +22,8 @@ pub struct Checker<'a> {
     source: &'a str,
     comment_ranges: &'a CommentRanges,
     rules: &'a [Rule],
+    /// The names the module binds, computed once when a rule that needs them is enabled.
+    module_bindings: Option<ModuleBindings>,
     outcome: CheckOutcome,
 }
 
@@ -30,6 +33,7 @@ impl<'a> Checker<'a> {
             source,
             comment_ranges,
             rules,
+            module_bindings: None,
             outcome: CheckOutcome::default(),
         }
     }
@@ -44,6 +48,11 @@ impl<'a> Checker<'a> {
         self.comment_ranges
     }
 
+    /// The names the module binds, when an enabled rule asked for them.
+    pub(crate) fn module_bindings(&self) -> Option<&ModuleBindings> {
+        self.module_bindings.as_ref()
+    }
+
     /// Records a diagnostic found by a rule.
     pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
         self.outcome.diagnostics.push(diagnostic);
@@ -51,6 +60,9 @@ impl<'a> Checker<'a> {
 
     /// Walks every statement and expression, calling each enabled rule's hooks.
     pub fn check_module(mut self, module: &ModModule) -> CheckOutcome {
+        if self.rules.contains(&Rule::IsinstanceChainToMatch) {
+            self.module_bindings = Some(ModuleBindings::of(module));
+        }
         self.visit_body(&module.body);
         self.outcome
     }
@@ -79,12 +91,17 @@ impl<'a> Checker<'a> {
                     if_chain_to_match::check_if(self, stmt_if);
                 }
             }
+            Rule::IsinstanceChainToMatch => {
+                if let Stmt::If(stmt_if) = stmt {
+                    isinstance_chain::check_if(self, stmt_if);
+                }
+            }
         }
     }
 
     fn run_expr_hook(&mut self, rule: Rule, _expr: &Expr) {
         match rule {
-            Rule::IfChainToMatch => {}
+            Rule::IfChainToMatch | Rule::IsinstanceChainToMatch => {}
         }
     }
 }

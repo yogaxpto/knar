@@ -138,12 +138,14 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
     let mut findings = Vec::new();
     let mut diffs = Vec::new();
     let mut fixed = 0;
+    let mut hidden = 0;
     for result in results {
         match result {
             Ok(report) => {
                 findings.extend(report.findings);
                 diffs.extend(report.diff);
                 fixed += report.fixed;
+                hidden += report.hidden;
                 for err in report.errors {
                     eprintln!("error: {err}");
                     failed = true;
@@ -161,9 +163,8 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
         diffs.sort();
         let texts: Vec<String> = diffs.into_iter().map(|(_, text)| text).collect();
         printer::print_diffs(&texts)?;
-        if fixed > 0 {
-            let plural = if fixed == 1 { "" } else { "s" };
-            eprintln!("Would fix {fixed} error{plural}.");
+        if let Some(line) = printer::diff_summary(fixed, hidden) {
+            eprintln!("{line}");
         }
         return Ok(if failed {
             Status::Error
@@ -207,6 +208,8 @@ struct FileReport {
     findings: Vec<Finding>,
     /// Fixes applied (or, with `--diff`, that would be).
     fixed: usize,
+    /// With `--diff`: findings with an unsafe fix the diff does not apply.
+    hidden: usize,
     /// With `--diff`: the path and the unified diff of a changed file.
     diff: Option<(String, String)>,
     /// Problems of this file other than a failed read, ready to print after `error: `.
@@ -239,6 +242,7 @@ fn process_file(
     let mut report = FileReport {
         findings: outcome.findings,
         fixed: outcome.fixed,
+        hidden: 0,
         diff: None,
         errors: outcome.error.into_iter().collect(),
     };
@@ -264,7 +268,8 @@ fn process_file(
         }
     }
     if mode == Mode::Diff {
-        // `--diff` prints no findings.
+        // `--diff` prints no findings; it only counts the unsafe fixes it did not apply.
+        report.hidden = printer::hidden_fixes(&report.findings, unsafe_fixes);
         report.findings.clear();
     }
     Ok(report)
