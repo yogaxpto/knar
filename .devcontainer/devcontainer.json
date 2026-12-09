@@ -1,0 +1,41 @@
+{
+  "name": "knar",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "workspaceFolder": "/workspaces/knar",
+  // Keep build output and the cargo cache in named volumes: much faster than a
+  // macOS bind mount, and they survive container rebuilds.
+  "mounts": [
+    "source=knar-target,target=/workspaces/knar/target,type=volume",
+    "source=knar-cargo-registry,target=/usr/local/cargo/registry,type=volume",
+    "source=knar-cargo-git,target=/usr/local/cargo/git,type=volume",
+    "source=knar-uv-cache,target=/home/vscode/.cache/uv,type=volume"
+  ],
+  "containerEnv": {
+    "CARGO_TERM_COLOR": "always",
+    "RUST_BACKTRACE": "1"
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "remoteUser": "vscode",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "rust-lang.rust-analyzer",
+        "vadimcn.vscode-lldb",
+        "tamasfe.even-better-toml",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "redhat.vscode-yaml"
+      ],
+      "settings": {
+        "rust-analyzer.check.command": "clippy",
+        "rust-analyzer.cargo.targetDir": true,
+        "python.defaultInterpreterPath": "/home/vscode/.local/bin/python",
+        "[rust]": { "editor.formatOnSave": true },
+        "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
+        "files.watcherExclude": { "**/target/**": true }
+      }
+    }
+  }
+}

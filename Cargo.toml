@@ -1,0 +1,30 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+authors = ["Diogo Santos Martins"]
+repository = "https://github.com/yogaxpto/knar"
+homepage = "https://github.com/yogaxpto/knar"
+
+[workspace.dependencies]
+# A dependency (internal crates included) is added by the change that first uses it:
+# Cargo warns on unused ones. The planned set is in knar-build-guide.md §2-3.
+
+# Ruff's internal component crates: pinned exactly, upgraded deliberately.
+ruff_python_ast = "=0.0.23"
+ruff_python_parser = "=0.0.23"
+ruff_python_trivia = "=0.0.23"
+ruff_source_file = "=0.0.23"
+ruff_text_size = "=0.0.23"
+
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

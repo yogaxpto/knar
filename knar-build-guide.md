@@ -1,0 +1,402 @@
+# knar — Build Guide
+
+> **knar** *(n.)* — a knot or gnarl in wood.
+> A fast Python linter, written in Rust, that finds tangled control flow and suggests (and auto-fixes) cleaner guards — starting with turning `if`/`elif` chains into `match` statements.
+
+---
+
+## 1. Vision and scope
+
+**What knar is**
+- A Rust-built CLI for the Python ecosystem, in the spirit of Ruff: fast, single binary, installable with `pip`/`uv`, configured from `pyproject.toml`.
+- Focused on **control-flow and guard quality**: branching that should be a `match`, guards that should be early returns, patterns that should be structural.
+- Every rule reports a diagnostic; rules that can be fixed **safely** also offer an auto-fix.
+
+**What knar is not**
+- Not a Ruff replacement. It runs *alongside* Ruff. If Ruff already has a rule (e.g. `RET505` superfluous `else` after `return`, `SIM116` dict lookup), knar does not duplicate it.
+- Not a formatter. Fixes produce valid code; users run `ruff format` afterwards if they want.
+- No type inference in v1. Rules must be decidable from syntax alone.
+
+**Design principles**
+1. **Correctness over coverage.** A missed suggestion is fine; a fix that changes behaviour is a bug. When in doubt, report without a fix, or skip.
+2. **Fast by default.** Parallel across files, one parse per file, no Python runtime needed.
+3. **Familiar UX.** Same mental model as Ruff: `check`, `--fix`, `--diff`, `select`/`ignore`, `# noqa: KNR001`.
+
+---
+
+## 2. Tech stack
+
+| Concern | Choice | Notes |
+|---|---|---|
+| Language | Rust (stable, edition 2024) | |
+| Python parser / AST | `ruff_python_parser`, `ruff_python_ast`, `ruff_text_size`, `ruff_source_file` | Published by Astral on crates.io (0.0.23 at time of writing). They are labelled *internal component crates* — **pin exact versions** (`=0.0.23`) and upgrade deliberately. |
+| Comment/trivia helpers | `ruff_python_trivia` | Detect comments inside a chain before fixing. |
+| CLI | `clap` (derive) | |
+| File discovery | `ignore` | Respects `.gitignore`, same as Ruff. |
+| Parallelism | `rayon` | One file per task. |
+| Config | `serde` + `toml` | Read `[tool.knar]` from `pyproject.toml`, or `knar.toml`. |
+| Diagnostic rendering | `annotate-snippets` | Ruff-style code frames. |
+| Diffs | `similar` | For `--diff`. |
+| Errors | `anyhow` (bin), `thiserror` (libs) | |
+| Tests | `insta` (snapshots) | Plus Python-side differential tests (see §8). |
+| Packaging | `maturin` with `bindings = "bin"` | Ships the binary inside a PyPI wheel, like Ruff. |
+
+**Fallback if the Ruff crates become painful:** `tree-sitter-python` (stable API, but a CST with less semantic structure). Keep the parser behind a thin internal module so a swap stays possible.
+
+---
+
+## 3. Repository layout
+
+```
+knar/
+├── Cargo.toml                # workspace
+├── pyproject.toml            # maturin packaging
+├── .pre-commit-hooks.yaml
+├── crates/
+│   ├── knar/                 # binary: CLI, I/O, output, exit codes
+│   ├── knar_linter/          # checker, rule registry, rules, fixes
+│   │   └── src/rules/
+│   │       ├── mod.rs
+│   │       ├── if_chain_to_match.rs      # KNR001
+│   │       ├── isinstance_chain.rs       # KNR002
+│   │       └── ...
+│   ├── knar_diagnostics/     # Diagnostic, Fix, Edit, Applicability
+│   ├── knar_workspace/       # config loading, file discovery, settings
+│   └── knar_python/          # re-exports of pinned ruff_* crates + helpers
+├── resources/test/fixtures/  # Python input files per rule
+└── docs/rules/               # one .md page per rule
+```
+
+Workspace `Cargo.toml` sketch:
+
+```toml
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ruff_python_parser = "=0.0.23"
+ruff_python_ast    = "=0.0.23"
+ruff_python_trivia = "=0.0.23"
+ruff_text_size     = "=0.0.23"
+ruff_source_file   = "=0.0.23"
+clap       = { version = "4", features = ["derive"] }
+ignore     = "0.4"
+rayon      = "1"
+serde      = { version = "1", features = ["derive"] }
+toml       = "0.8"
+annotate-snippets = "0.11"
+similar    = "2"
+anyhow     = "1"
+thiserror  = "2"
+insta      = "1"
+```
+
+> Check the latest versions with `cargo search <crate>` when you start; versions above are a starting point.
+
+---
+
+## 4. Architecture
+
+```
+files ──► discover (ignore) ──► rayon par_iter
+                                   │
+                                   ▼
+                     read source ─► parse (ruff_python_parser)
+                                   │
+                                   ▼
+                     Checker walks AST (ruff_python_ast::visitor)
+                       └─ dispatches nodes to enabled rules
+                                   │
+                                   ▼
+                     Vec<Diagnostic { code, range, message, fix: Option<Fix> }>
+                                   │
+                     filter by # noqa / per-file-ignores
+                                   │
+              ┌────────────────────┼─────────────────────┐
+              ▼                    ▼                     ▼
+          report              --diff                 --fix
+     (text/json/github)   (similar unified diff)  (apply edits, re-parse,
+                                                   loop until stable)
+```
+
+### Core types (`knar_diagnostics`)
+
+```rust
+pub struct Diagnostic {
+    pub rule: Rule,              // e.g. Rule::IfChainToMatch
+    pub range: TextRange,
+    pub message: String,
+    pub fix: Option<Fix>,
+}
+
+pub struct Fix {
+    pub edits: Vec<Edit>,        // non-overlapping
+    pub applicability: Applicability,
+}
+
+pub struct Edit {
+    pub range: TextRange,
+    pub content: String,
+}
+
+pub enum Applicability {
+    Safe,        // applied by --fix
+    Unsafe,      // applied only with --unsafe-fixes
+    DisplayOnly, // shown, never applied
+}
+```
+
+### Rule registry
+
+- Each rule is a unit struct with metadata: `code`, `name`, `summary`, `fix_availability`, `min_python`.
+- A `Rule` enum (generated by a small `macro_rules!`) lists all rules so `select`/`ignore` can be parsed and validated.
+- The `Checker` holds the enabled-rule set and calls each rule's `check_<node>` hook only if enabled.
+
+### Fix strategy: text edits, not AST regeneration
+
+Regenerating code from the AST loses comments and formatting. Instead:
+1. Build the new `match` header and `case` lines as strings.
+2. **Reuse each branch body by slicing the original source** (`&source[body_range]`), re-indented by one level.
+3. Emit one `Edit` replacing the whole `if` statement's range.
+4. After applying, **re-parse the file**; if parsing fails, discard the fix and report an internal error (this guard should never fire, but it protects users).
+5. Re-run checks and repeat until no fixes apply (cap at ~10 iterations, like Ruff).
+
+---
+
+## 5. Rule catalogue (initial)
+
+Code prefix: **`KNR`**. Group by hundreds as the project grows.
+
+| Code | Name | Fix | Summary |
+|---|---|---|---|
+| KNR001 | `if-chain-to-match` | Safe* | `if`/`elif` chain comparing one subject with `==` to literals → `match` |
+| KNR002 | `isinstance-chain-to-match` | Safe* | Chain of `isinstance(x, T)` → `case T():` class patterns |
+| KNR003 | `membership-chain-to-match` | Safe* | `x in (1, 2)` branches → `case 1 \| 2:` (folded into KNR001 output) |
+| KNR004 | `len-index-chain-to-match` | Unsafe | `len(x) == 2 and x[0] == "a"` → sequence patterns |
+| KNR005 | `mapping-check-to-match` | Unsafe | `"type" in d and d["type"] == "x"` → mapping patterns |
+| KNR101 | `nested-guard-to-early-return` | Unsafe | `if cond:` wrapping the whole function body → invert and return early |
+| KNR102 | `duplicate-case-pattern` | None | Two `case` clauses with an identical pattern |
+| KNR103 | `match-missing-default` | None | `match` with no `case _:` and no exhaustive structure (opt-in) |
+
+\*Safe only when every condition in §6 holds; otherwise reported with `DisplayOnly`.
+
+Ship **KNR001 + KNR002** in v0.1. Everything else comes later.
+
+---
+
+## 6. KNR001 semantics — when the conversion is equivalent
+
+This is the heart of the project. Get it right and document it on the rule page.
+
+**Trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and an optional `else`, where every condition fits a supported shape against the *same* subject.
+
+**Supported condition shapes**
+
+| Condition | Case pattern | Notes |
+|---|---|---|
+| `x == 1`, `x == "a"`, `x == -2.5`, `x == b"x"` | `case 1:` etc. | Literal value patterns compare with `==`. |
+| `x == Color.RED` | `case Color.RED:` | Dotted names are value patterns (`==`). |
+| `x is None` / `x is True` / `x is False` | `case None:` / `case True:` / `case False:` | These singletons compare with `is`. |
+| `x in (1, 2, 3)` / `x in {...}` / `x in [...]` with literal items | `case 1 \| 2 \| 3:` | |
+| `x == 1 or x == 2` | `case 1 \| 2:` | |
+| `isinstance(x, int)` | `case int():` | KNR002. Tuple of types → `case int() \| str():`. |
+| `else:` | `case _:` | |
+
+**Bail out (no fix, or don't report) when:**
+1. **Target version < 3.10.** Read `target-version` from config, falling back to `requires-python`.
+2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ.
+3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip; anything else, bail).
+4. **The compared value is a bare name** (`x == LIMIT`). `case LIMIT:` is a *capture pattern* and would always match. This is the most dangerous trap. Only literals and dotted names are allowed.
+5. **`x == True` / `x == False` / `x == None`.** Converting to `case True:` changes `==` to `is` (`1 == True`, but `1` does not match `case True:`). Report without a fix.
+6. **Walrus or other side effects** in any condition.
+7. **Comments** sit between the `if`/`elif` keywords and their colons (they would be lost). Comments *inside* bodies are fine, because bodies are sliced verbatim.
+8. **The chain mixes supported and unsupported conditions.** v1 is all or nothing. Later you can convert the supported prefix and nest the rest under `case _:`.
+9. **Duplicate literals** across branches: the chain silently picks the first, and `match` does too, but flag it because it's almost certainly a bug.
+
+**Example**
+
+```python
+# before
+if status == 200:
+    handle_ok()
+elif status == 404 or status == 410:
+    handle_missing()
+elif status in (500, 502, 503):
+    retry()
+else:
+    fail(status)
+
+# after (KNR001 fix)
+match status:
+    case 200:
+        handle_ok()
+    case 404 | 410:
+        handle_missing()
+    case 500 | 502 | 503:
+        retry()
+    case _:
+        fail(status)
+```
+
+---
+
+## 7. CLI and configuration
+
+### Commands
+
+```bash
+knar check [PATHS]...            # default: current directory
+knar check --fix                 # apply safe fixes
+knar check --fix --unsafe-fixes  # also apply unsafe fixes
+knar check --diff                # show fixes as a unified diff, write nothing
+knar check --output-format json  # text | json | github | concise
+knar rule KNR001                 # print the rule's documentation
+knar rules                       # list all rules
+```
+
+**Exit codes** (same as Ruff): `0` = no violations, `1` = violations found, `2` = config/IO/internal error.
+
+### Configuration (`pyproject.toml`)
+
+```toml
+[tool.knar]
+target-version = "py312"     # falls back to [project].requires-python
+select = ["KNR0"]            # prefix matching, like Ruff
+ignore = ["KNR005"]
+exclude = ["migrations/"]
+
+[tool.knar.rules.if-chain-to-match]
+min-branches = 3
+
+[tool.knar.per-file-ignores]
+"tests/**" = ["KNR101"]
+```
+
+Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept `# knar: ignore[KNR001]` too.
+
+---
+
+## 8. Testing strategy
+
+1. **Snapshot tests (`insta`)**: one fixture file per rule in `resources/test/fixtures/KNR001.py` holding positive *and* negative cases. A snapshot captures diagnostics plus the fixed output.
+2. **Round-trip parse test**: every fixed output must parse cleanly.
+3. **Idempotence test**: running `--fix` on already-fixed output produces no further changes.
+4. **Differential (behaviour) tests**: the most important layer.
+   - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
+   - This catches the `True == 1` and capture-pattern class of bugs automatically.
+5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
+
+---
+
+## 9. Packaging and distribution
+
+**`pyproject.toml`** (repo root):
+
+```toml
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "knar"
+description = "A fast Python linter for cleaner control flow, written in Rust."
+requires-python = ">=3.8"
+license = "MIT"
+classifiers = ["Programming Language :: Rust", "Topic :: Software Development :: Quality Assurance"]
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "crates/knar/Cargo.toml"
+```
+
+> `requires-python` is about *installing* the wheel. Linted code can target any version, since knar checks `target-version` before suggesting `match`.
+
+- **CI:** generate a release workflow with `maturin generate-ci github`. It builds wheels for Linux (manylinux + musl), macOS (x86_64 + arm64), and Windows.
+- **Installs:** `pip install knar`, `uv tool install knar`, `uvx knar check`, `cargo install knar`.
+
+**pre-commit** (`.pre-commit-hooks.yaml`):
+
+```yaml
+- id: knar
+  name: knar
+  entry: knar check --force-exclude
+  language: python
+  types_or: [python, pyi]
+  require_serial: true
+- id: knar-fix
+  name: knar (fix)
+  entry: knar check --fix --force-exclude
+  language: python
+  types_or: [python, pyi]
+  require_serial: true
+```
+
+---
+
+## 10. Roadmap
+
+**M0: Setup (day 1)**
+- [ ] Reserve the name: publish placeholder `0.0.0` on PyPI, and create the GitHub repo.
+- [x] Workspace skeleton, CI (fmt, clippy `-D warnings`, test), MIT license.
+
+**M1: Parse and walk**
+- [ ] `knar check` discovers files, parses them in parallel, and reports syntax errors cleanly.
+- [ ] `Checker` + visitor + an empty rule registry; `--output-format text|json`.
+
+**M2: First rule (v0.1.0)**
+- [ ] KNR001 diagnostics only, all bail-out conditions from §6.
+- [ ] KNR001 fix with text edits, re-parse guard, `--fix` / `--diff`.
+- [ ] Differential test harness.
+- [ ] KNR002 (isinstance chains).
+- [ ] Release via maturin and add the pre-commit hook.
+
+**M3: Config and polish (v0.2)**
+- [ ] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
+- [ ] `knar rule <CODE>` docs, `github` output format.
+- [ ] Ecosystem benchmark versus a baseline (e.g. time to lint CPython `Lib/`).
+
+**M4: Structural patterns (v0.3+)**
+- [ ] KNR004 sequence patterns, KNR005 mapping patterns (unsafe fixes).
+- [ ] Partial-chain conversion (supported prefix plus `case _:` remainder).
+- [ ] KNR101 early-return guards.
+
+**Later**
+- [ ] LSP server (`knar server`) for editor integration.
+- [ ] Optional type-aware rules (exhaustiveness over `Enum`/`Literal`).
+
+---
+
+## 11. First commands
+
+```bash
+cargo new --vcs git knar && cd knar
+# convert to a workspace, then:
+cargo new --lib crates/knar_linter
+cargo new --lib crates/knar_diagnostics
+cargo new --lib crates/knar_workspace
+cargo new --lib crates/knar_python
+cargo new crates/knar
+
+cargo add -p knar_python ruff_python_parser@=0.0.23 ruff_python_ast@=0.0.23 \
+  ruff_text_size@=0.0.23 ruff_source_file@=0.0.23 ruff_python_trivia@=0.0.23
+cargo add -p knar clap --features derive
+cargo add -p knar ignore rayon anyhow
+
+uv tool install maturin
+maturin develop      # builds and installs into the current venv
+knar check examples/
+```
+
+---
+
+## 12. References
+
+- Ruff source (architecture to borrow from): https://github.com/astral-sh/ruff
+- PEP 634 (match spec), PEP 636 (tutorial): https://peps.python.org/pep-0634/ · https://peps.python.org/pep-0636/
+- maturin user guide: https://www.maturin.rs
+- Prior art in Python: `matchify` (LibCST-based if→match converter) on PyPI

@@ -1,0 +1,15 @@
+[package]
+name = "knar"
+description = "A fast Python linter for cleaner control flow, written in Rust."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+clap = { workspace = true }
+
+[lints]
+workspace = true
