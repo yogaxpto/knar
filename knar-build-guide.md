@@ -13,7 +13,7 @@
 - Every rule reports a diagnostic; rules that can be fixed **safely** also offer an auto-fix.
 
 **What knar is not**
-- Not a Ruff replacement or add-on. It shares Ruff's idea (a tool built in Rust so that Python projects work better) and borrows its parser crates, but it is a separate tool with its own rules. If Ruff already has a rule (e.g. `RET505` superfluous `else` after `return`, `SIM116` dict lookup), knar does not duplicate it.
+- Not a Ruff replacement or add-on. It shares Ruff's idea (a tool built in Rust so that Python projects work better) and borrows its parser crates, but it is a separate tool with its own rules. If Ruff already has a rule (e.g. `RET505` superfluous `else` after `return`), knar does not duplicate it. `SIM116` turns a chain of at least three `<name> == <literal>` arms that return values with no effect (no call, subscript or arithmetic) into a dict lookup: on Python 3.8 and 3.9 knar leaves exactly those chains to it, and covers the rest, such as arms that run code, returns with a call, `in` arms, attribute subjects and enum keys (KNR001 rewrites them into a dict dispatch).
 - Not a formatter. Fixes produce valid code; users run `ruff format` afterwards if they want.
 - No type inference in v1. Rules must be decidable from syntax alone.
 
@@ -174,7 +174,7 @@ Code prefix: **`KNR`**. Group by hundreds as the project grows.
 
 | Code | Name | Fix | Summary |
 |---|---|---|---|
-| KNR001 | `if-chain-to-match` | Safe* | `if`/`elif` chain comparing one subject with `==` to literals → `match` |
+| KNR001 | `if-chain-to-match` | Safe* on 3.10+, Unsafe on 3.8/3.9 | `if`/`elif` chain comparing one subject with `==` to literals → `match`; on 3.8/3.9 → dict dispatch (`{...}.get(x, lambda: ...)()`) |
 | KNR002 | `isinstance-chain-to-match` | Safe* | Chain of `isinstance(x, T)` → `case T():` class patterns |
 | KNR003 | `membership-chain-to-match` | Safe* | `x in (1, 2)` branches → `case 1 \| 2:` (folded into KNR001 output) |
 | KNR004 | `len-index-chain-to-match` | Unsafe | `len(x) == 2 and x[0] == "a"` → sequence patterns |
@@ -208,7 +208,7 @@ This is the heart of the project. Get it right and document it on the rule page.
 | `else:` | `case _:` | |
 
 **Bail out (no fix, or don't report) when:**
-1. **Target version < 3.10.** Read `target-version` from config, falling back to `requires-python`.
+1. **Target version < 3.8** (no report). Read `target-version` from config, falling back to `requires-python`. On 3.8 and 3.9 KNR001 does not write a `match`: it reports the chain with an Unsafe dict-dispatch fix (see `docs/rules/KNR001.md`), and bails out of the chains the dispatch cannot express (arms of more than one statement or of mixed kinds, return chains without a returning else, chains Ruff's SIM116 reports left to it, `lambda`-scope hazards, keys equal as dict keys, comments). KNR002 stays at 3.10.
 2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ.
 3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip, but only for int, str and bytes literals; a float, complex or dotted name on the left gets no safe fix. Anything else, bail).
 4. **The compared value is a bare name** (`x == LIMIT`). `case LIMIT:` is a *capture pattern* and would always match. This is the most dangerous trap. Only literals and dotted names are allowed.
@@ -307,7 +307,7 @@ Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept 
 4. **Differential (behaviour) tests**: the most important layer.
    - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
-   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
+   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
 6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.

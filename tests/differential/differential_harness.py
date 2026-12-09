@@ -2,8 +2,9 @@
 
 A rule's harness (`knr001_harness`, `knr002_harness`) binds this module to one `RuleFixture`: the
 rule code, its fixture file and a module-name prefix. Every loader takes that object first and is
-cached per rule (`functools.cache`; `RuleFixture` is frozen, so hashable). knar runs on copies in a
-`tempfile.mkdtemp` directory, never on the fixture itself.
+cached per rule (`functools.lru_cache`, as `functools.cache` is 3.9+; `RuleFixture` is frozen, so
+hashable). knar runs on copies in a `tempfile.mkdtemp` directory, never on the fixture itself. The
+module imports on Python 3.8 and later, so the KNR001 dict dispatch tests can use it there.
 """
 
 from __future__ import annotations
@@ -97,7 +98,7 @@ class Recipe:
 # ---------------------------------------------------------------------------------------------
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def fixture_text(rule: RuleFixture) -> str:
     return rule.fixture.read_text(encoding="utf-8")
 
@@ -106,10 +107,10 @@ def source_lines(text: str) -> tuple[str, ...]:
     # Numbered as Python and `ast` number them: `str.splitlines` also breaks at `\x0c`, `\x85`
     # and other separators, universal newlines only at `\n`, `\r\n` and `\r`.
     lines = io.StringIO(text, newline=None)
-    return tuple(line.removesuffix("\n") for line in lines)
+    return tuple(line[:-1] if line.endswith("\n") else line for line in lines)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def fixture_lines(rule: RuleFixture) -> tuple[str, ...]:
     return source_lines(fixture_text(rule))
 
@@ -128,7 +129,7 @@ def function_nodes(text: str, methods: bool) -> dict[str, ast.FunctionDef]:
     return found
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def functions(rule: RuleFixture) -> dict[str, ast.FunctionDef]:
     return function_nodes(fixture_text(rule), rule.methods)
 
@@ -154,7 +155,7 @@ def _case(rule: RuleFixture, name: str, marker: re.Pattern[str]) -> Case:
     return Case(name, params, _marked_chain_lines(rule, name, marker))
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _expect_cases(rule: RuleFixture) -> tuple[Case, ...]:
     cases = (_case(rule, name, rule.expect_marker) for name in functions(rule))
     return tuple(case for case in cases if case.chain_lines)
@@ -179,7 +180,7 @@ def case_for(rule: RuleFixture, name: str) -> Case:
 # ---------------------------------------------------------------------------------------------
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def workdir(rule: RuleFixture) -> Path:
     path = Path(tempfile.mkdtemp(prefix=f"{rule.module_prefix}-harness-"))
     atexit.register(shutil.rmtree, path, ignore_errors=True)
@@ -219,7 +220,7 @@ def diagnostics_of(rule: RuleFixture, copy: Path) -> tuple[dict, ...]:
     return tuple(d for d in json.loads(result.stdout) if d["code"] == rule.code)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def fixed_path(rule: RuleFixture, unsafe: bool) -> Path:
     copy = write_copy(rule, "unsafe_fixed" if unsafe else "fixed")
     fix_file(rule, copy, unsafe)
@@ -231,7 +232,7 @@ def fixed_source(rule: RuleFixture, unsafe: bool = False) -> str:
     return fixed_path(rule, unsafe).read_text(encoding="utf-8")
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _fixed_functions(rule: RuleFixture, unsafe: bool) -> dict[str, str]:
     text = fixed_source(rule, unsafe)
     return {
@@ -240,7 +241,7 @@ def _fixed_functions(rule: RuleFixture, unsafe: bool) -> dict[str, str]:
     }
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _fixable_cases(rule: RuleFixture, unsafe: bool) -> tuple[Case, ...]:
     fixed = _fixed_functions(rule, unsafe)
     text = fixture_text(rule)
@@ -257,7 +258,7 @@ def fixable_cases(rule: RuleFixture, unsafe: bool = False) -> list[Case]:
     return list(_fixable_cases(rule, unsafe))
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def diagnostics(rule: RuleFixture) -> tuple[dict, ...]:
     return diagnostics_of(rule, write_copy(rule, "json"))
 
@@ -289,7 +290,7 @@ def module_from_source(rule: RuleFixture, source: str, name: str) -> types.Modul
     return import_from(write_copy(rule, "source", source), name)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def original_module(rule: RuleFixture) -> types.ModuleType:
     """The fixture copy, imported as `<module_prefix>_original`."""
     return import_from(write_copy(rule, "original"), f"{rule.module_prefix}_original")
@@ -300,7 +301,7 @@ def fixed_module(rule: RuleFixture, unsafe: bool = False) -> types.ModuleType:
     return _fixed_module(rule, unsafe)
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _fixed_module(rule: RuleFixture, unsafe: bool) -> types.ModuleType:
     suffix = "unsafe_fixed" if unsafe else "fixed"
     return import_from(fixed_path(rule, unsafe), f"{rule.module_prefix}_{suffix}")
@@ -311,7 +312,7 @@ def _fixed_module(rule: RuleFixture, unsafe: bool) -> types.ModuleType:
 # ---------------------------------------------------------------------------------------------
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def _eq_class(base: type, mode: str, hashable: bool) -> type:
     if mode not in EQ_MODES:
         raise ValueError(f"unknown mode {mode!r}, expected one of {EQ_MODES}")
@@ -403,7 +404,7 @@ def chain_nodes(head: ast.If, lines: Sequence[str]) -> list[ast.If]:
 Shape = tuple
 
 
-@functools.cache
+@functools.lru_cache(maxsize=None)
 def shapes(rule: RuleFixture, case: Case) -> tuple[Shape, ...]:
     function = functions(rule)[case.name]
     parents = {
@@ -503,8 +504,11 @@ def shaped_arguments(rule: RuleFixture, case: Case, *leaves: object) -> tuple:
     """
     if len(leaves) != len(case.params):
         raise ValueError(f"{case.name} takes {len(case.params)} leaves, got {len(leaves)}")
+    case_shapes = shapes(rule, case)
+    if len(case_shapes) != len(leaves):
+        raise ValueError(f"{case.name} has {len(case_shapes)} shapes, got {len(leaves)} leaves")
     arguments = []
-    for shape, leaf in zip(shapes(rule, case), leaves, strict=True):
+    for shape, leaf in zip(case_shapes, leaves):
         if shape[0] == "list":
             arguments.append([leaf])
         elif shape[0] == "namespace":
@@ -549,7 +553,7 @@ def canonical(value: object) -> str:
     if isinstance(value, tuple):
         inner = ", ".join(canonical(item) for item in value)
         return f"({inner},)" if len(value) == 1 else f"({inner})"
-    if isinstance(value, set | frozenset):
+    if isinstance(value, (set, frozenset)):
         return "{" + ", ".join(sorted(canonical(item) for item in value)) + "}"
     if isinstance(value, dict):
         items = ", ".join(f"{canonical(key)}: {canonical(item)}" for key, item in value.items())

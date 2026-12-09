@@ -38,6 +38,7 @@ pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<
     let comment_ranges = CommentRanges::from(parsed.tokens());
     diagnostics.extend(
         Checker::new(source, &comment_ranges, &rules)
+            .with_target_version(settings.target_version)
             .check_module(parsed.syntax())
             .diagnostics,
     );

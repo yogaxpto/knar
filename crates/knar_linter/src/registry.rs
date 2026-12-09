@@ -82,7 +82,7 @@ define_rules! {
         "if-chain-to-match",
         "`if`/`elif` chain comparing one subject against literals can be a `match` statement",
         FixAvailability::Sometimes,
-        PythonVersion::PY310
+        PythonVersion::PY38
     ),
     (
         IsinstanceChainToMatch,
@@ -142,7 +142,7 @@ mod tests {
             "`if`/`elif` chain comparing one subject against literals can be a `match` statement"
         );
         assert_eq!(rule.fix_availability(), FixAvailability::Sometimes);
-        assert_eq!(rule.min_python_version(), PythonVersion::PY310);
+        assert_eq!(rule.min_python_version(), PythonVersion::PY38);
     }
 
     #[test]

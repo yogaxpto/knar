@@ -9,6 +9,9 @@
 //! [`match_chain`], which this rule shares with the other rules that rewrite a chain; what
 //! decides whether the rewrite is equivalent stays here.
 //!
+//! On a target below Python 3.10 there is no `match`: the rule then reports only the chains
+//! [`dict_dispatch`] accepts, with an `Unsafe` dict dispatch fix, and nothing else.
+//!
 //! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
 //! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
 //! plain name or attribute chain (so evaluating it once or once per branch is the same), and
@@ -26,16 +29,18 @@
 use std::collections::HashSet;
 
 use knar_diagnostics::{Applicability, Diagnostic, Fix};
-use knar_python::ast::{CmpOp, Expr, Number, StmtIf, UnaryOp};
+use knar_python::ast::{CmpOp, Expr, Number, PythonVersion, StmtIf, UnaryOp};
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::CommentRanges;
 
 use crate::checker::Checker;
 use crate::registry::Rule;
 use crate::rules::match_chain::{
-    self, Arm, CasePattern, MIN_ARMS, PatternKind, TextBailOut, conditions, dotted_text,
-    flatten_or, match_fix,
+    self, Arm, CasePattern, MIN_ARMS, PatternKind, TextBailOut, conditions, dispatch_fix,
+    dotted_text, flatten_or, match_fix,
 };
+
+mod dict_dispatch;
 
 /// The parsed chain. The fix builder builds the `match` from this.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +49,8 @@ pub(crate) struct IfChain {
     pub subject: String,
     /// The arms in source order; a final `else` arm has no patterns (it becomes `case _:`).
     pub arms: Vec<Arm>,
+    /// What each pattern compares with, in the order of the patterns of `arms`.
+    keys: Vec<ValueKey>,
     /// Whether the chain can be rewritten without changing behaviour.
     pub verdict: Verdict,
 }
@@ -143,6 +150,10 @@ pub(crate) fn analyze(
 /// Reports `stmt` when it is a chain [`analyze`] accepts. A chain is reported once, on its
 /// outermost `if`: `elif` clauses are not statements.
 pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
+    if checker.target_version() < PythonVersion::PY310 {
+        check_dispatch(checker, stmt);
+        return;
+    }
     let Some(chain) = analyze(stmt, checker.source(), checker.comment_ranges()) else {
         return;
     };
@@ -162,6 +173,37 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
         Some(fix) => diagnostic.with_fix(fix),
         None => diagnostic,
     });
+}
+
+/// Reports `stmt` on a target below 3.10, where the fix is a dict dispatch: only when the chain
+/// can be one (see [`dict_dispatch`]), and always with the `Unsafe` fix.
+fn check_dispatch(checker: &mut Checker, stmt: &StmtIf) {
+    let source = checker.source();
+    let Some(chain) = analyze(stmt, source, checker.comment_ranges()) else {
+        return;
+    };
+    let Some(first_arm) = chain.arms.first() else {
+        return;
+    };
+    let Some(dispatch) = dict_dispatch::plan(stmt, &chain, source, checker.in_class_body()) else {
+        return;
+    };
+    let Some(fix) = dispatch_fix(
+        stmt,
+        &chain.arms,
+        &dispatch,
+        source,
+        checker.comment_ranges(),
+    ) else {
+        return;
+    };
+    let message = format!(
+        "Convert `if`/`elif` chain on `{}` to a dict dispatch",
+        chain.subject
+    );
+    checker.report(
+        Diagnostic::rule(Rule::IfChainToMatch.code(), message, first_arm.header).with_fix(fix),
+    );
 }
 
 /// The rewrite of `stmt` into a `match`, when it is exact: `Safe` for a fixable chain,
@@ -429,9 +471,13 @@ fn build_chain(
     Some(IfChain {
         subject: subject.to_string(),
         arms,
+        keys,
         verdict,
     })
 }
+
+#[cfg(test)]
+mod dispatch_tests;
 
 #[cfg(test)]
 mod tests {

@@ -6,6 +6,8 @@
 //! (a [`CasePattern`] per comparison). [`arms`] then finds the header and body of every arm and the
 //! first text problem that makes the rewrite inexact ([`TextBailOut`]), and [`match_fix`] builds
 //! the one edit that replaces the statement with a `match` (see [`fix`] for the text itself).
+//! [`dispatch_fix`] builds the other rewrite, a dict dispatch for a target below Python 3.10 (see
+//! [`dispatch`]).
 //! What makes a chain equivalent to its `match` is the rule's business, not this module's: it
 //! only decides whether the text can be rewritten exactly.
 
@@ -14,9 +16,11 @@ use knar_python::ast::{BoolOp, Expr, StmtIf};
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
 
+mod dispatch;
 mod fix;
 
-pub(crate) use fix::match_text;
+pub(crate) use dispatch::{Dispatch, DispatchArm, dispatch_fix};
+pub(crate) use fix::{bodies, match_text};
 
 /// Fewest arms (`if`, `elif`s and `else`) a chain needs to be reported.
 pub(crate) const MIN_ARMS: usize = 3;

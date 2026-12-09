@@ -56,6 +56,34 @@ jobs:
         env:
           KNAR_BIN: target/debug/knar
 
+  # KNR001's dict dispatch fix (the form for targets 3.8 and 3.9) must keep the behaviour of the
+  # chain it rewrites, and the harness behind it must itself run on those interpreters. Only the
+  # dispatch tests run here; the match tests need 3.10. setup-python has no 3.8 build for
+  # ubuntu-24.04, so 3.8 runs on ubuntu-22.04. pytest 8 and hypothesis 6.113 are the last
+  # releases that install on 3.8.
+  differential-dispatch:
+    name: differential-dispatch (${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python: "3.8"
+            os: ubuntu-22.04
+          - python: "3.9"
+            os: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p knar
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install "pytest>=8,<9" "hypothesis>=6.100,<6.114"
+      - run: python -m pytest -q tests/differential/test_knr001_dispatch_*.py
+        env:
+          KNAR_BIN: target/debug/knar
+
   # End-to-end correctness of KNR001 and KNR002 on real code: knar checks and
   # fixes the whole Django tree pinned in tests/e2e/corpus.toml, and Django's
   # full test suite must give the same result before and after the fix (after

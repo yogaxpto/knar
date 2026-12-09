@@ -2,12 +2,13 @@
 
 use knar_diagnostics::Diagnostic;
 use knar_python::ast::visitor::{self, Visitor};
-use knar_python::ast::{Expr, ModModule, Stmt};
+use knar_python::ast::{Expr, ModModule, PythonVersion, Stmt};
 use knar_python::trivia::CommentRanges;
 
 use crate::registry::Rule;
 use crate::rules::if_chain_to_match;
 use crate::rules::isinstance_chain::{self, ModuleBindings};
+use crate::settings::DEFAULT_TARGET_VERSION;
 
 /// What a walk found and how much it walked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -24,6 +25,10 @@ pub struct Checker<'a> {
     rules: &'a [Rule],
     /// The names the module binds, computed once when a rule that needs them is enabled.
     module_bindings: Option<ModuleBindings>,
+    /// The oldest Python version the code must run on.
+    target_version: PythonVersion,
+    /// Whether the nearest enclosing scope of the statement being visited is a class body.
+    in_class_body: bool,
     outcome: CheckOutcome,
 }
 
@@ -34,8 +39,29 @@ impl<'a> Checker<'a> {
             comment_ranges,
             rules,
             module_bindings: None,
+            target_version: DEFAULT_TARGET_VERSION,
+            in_class_body: false,
             outcome: CheckOutcome::default(),
         }
+    }
+
+    /// Sets the oldest Python version the code must run on; rules that pick their rewrite by
+    /// version read it back with [`Checker::target_version`].
+    #[must_use]
+    pub fn with_target_version(mut self, target_version: PythonVersion) -> Self {
+        self.target_version = target_version;
+        self
+    }
+
+    /// The oldest Python version the code must run on.
+    pub(crate) fn target_version(&self) -> PythonVersion {
+        self.target_version
+    }
+
+    /// Whether the nearest enclosing scope of the statement being checked is a class body: a
+    /// `def` or `lambda` inside the class starts a scope of its own.
+    pub(crate) fn in_class_body(&self) -> bool {
+        self.in_class_body
     }
 
     /// The source text being checked.
@@ -110,7 +136,14 @@ impl<'a, 'ast> Visitor<'ast> for Checker<'a> {
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         self.outcome.statements_visited += 1;
         self.check_stmt(stmt);
+        let outer_scope_is_class = self.in_class_body;
+        match stmt {
+            Stmt::ClassDef(_) => self.in_class_body = true,
+            Stmt::FunctionDef(_) => self.in_class_body = false,
+            _ => {}
+        }
         visitor::walk_stmt(self, stmt);
+        self.in_class_body = outer_scope_is_class;
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {

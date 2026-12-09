@@ -91,7 +91,7 @@ pub(crate) fn match_text(
 }
 
 /// The statements of each arm of `stmt`.
-pub(super) fn bodies(stmt: &StmtIf) -> impl Iterator<Item = &[Stmt]> {
+pub(crate) fn bodies(stmt: &StmtIf) -> impl Iterator<Item = &[Stmt]> {
     std::iter::once(&stmt.body[..])
         .chain(stmt.elif_else_clauses.iter().map(|clause| &clause.body[..]))
 }
@@ -131,7 +131,7 @@ fn has_line_break(text: &str) -> bool {
 }
 
 /// The indentation of the line `offset` is on, when only blanks come before `offset` on it.
-fn line_indent(source: &str, offset: TextSize) -> Option<&str> {
+pub(super) fn line_indent(source: &str, offset: TextSize) -> Option<&str> {
     let before = &source[..usize::from(offset)];
     let line_start = before.rfind(['\n', '\r']).map_or(0, |index| index + 1);
     let indent = &before[line_start..];
@@ -144,7 +144,7 @@ fn line_indent(source: &str, offset: TextSize) -> Option<&str> {
 /// The indent unit: how much deeper the first body that starts on its own line is than the `if`.
 /// A chain with all bodies on their header lines shows none: tabs if the `if` is tab-indented,
 /// four spaces otherwise.
-fn indent_unit<'s>(arms: &[Arm], source: &'s str, if_indent: &str) -> Option<&'s str> {
+pub(super) fn indent_unit<'s>(arms: &[Arm], source: &'s str, if_indent: &str) -> Option<&'s str> {
     let Some(arm) = arms.iter().find(|arm| !body_on_header_line(arm, source)) else {
         return Some(if if_indent.contains('\t') {
             "\t"
