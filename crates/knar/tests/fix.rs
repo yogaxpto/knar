@@ -2,7 +2,8 @@
 //! diff, the exit codes and the I/O errors.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -125,6 +126,44 @@ elif status == 4:
     pass
 ";
 
+const TAB_THEN_SPACES: &str = "\
+def f(x):
+\tif x == 1:
+\t    return 1
+\telif x == 2:
+\t    return 2
+\telse:
+\t    return 3
+
+def g(x):
+\tif x == 1:
+\t    return 1
+\telif x == 2:
+\t    return 2
+\telse:
+\t    return 3
+";
+
+const TAB_THEN_SPACES_FIXED: &str = "\
+def f(x):
+\tmatch x:
+\t    case 1:
+\t        return 1
+\t    case 2:
+\t        return 2
+\t    case _:
+\t        return 3
+
+def g(x):
+\tmatch x:
+\t    case 1:
+\t        return 1
+\t    case 2:
+\t        return 2
+\t    case _:
+\t        return 3
+";
+
 const INDENTED_CHAIN: &str = "\
 def handle(status):
     if status == 200:
@@ -195,6 +234,45 @@ fn json_array(output: &Output) -> Vec<Value> {
 fn set_mode(dir: &Path, relative: &str, mode: u32) {
     fs::set_permissions(dir.join(relative), fs::Permissions::from_mode(mode))
         .expect("the permissions are set");
+}
+
+/// The names of the entries of `dir`, sorted.
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .expect("the directory is read")
+        .map(|entry| {
+            entry
+                .expect("the entry is read")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+fn inode(dir: &Path, relative: &str) -> u64 {
+    fs::metadata(dir.join(relative))
+        .expect("the metadata is read")
+        .ino()
+}
+
+/// Whether CPython compiles the file (a `TabError` or `SyntaxError` makes this false).
+fn python_compiles(path: &Path) -> Result<(), String> {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], 'exec')",
+        ])
+        .arg(path)
+        .output()
+        .expect("python3 runs");
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(stderr(&output))
+    }
 }
 
 // --fix
@@ -397,6 +475,207 @@ fn fix_of_a_read_only_file_that_needs_a_fix_fails_to_write_and_exits_2() {
     assert_eq!(read(tmp.path(), "a.py"), CHAIN);
 }
 
+#[test]
+fn a_failed_write_prints_the_findings_of_the_file_on_disk_and_counts_nothing_fixed() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    set_mode(tmp.path(), "a.py", 0o444);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(
+        stdout(&output),
+        "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+         Found 1 error.\n\
+         [*] 1 fixable with the `--fix` option.\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stdout(&output).contains("fixed"),
+        "stdout: {}",
+        stdout(&output)
+    );
+    let err = stderr(&output);
+    let line = err
+        .lines()
+        .find(|line| line.contains("Failed to write"))
+        .unwrap_or_else(|| panic!("no stderr line reports the write: {err}"));
+    assert!(line.starts_with("error: Failed to write a.py: "), "{line}");
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN);
+}
+
+#[test]
+fn a_failed_write_in_one_file_still_fixes_and_counts_the_others() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    set_mode(tmp.path(), "a.py", 0o444);
+    write(tmp.path(), "b.py", CHAIN);
+
+    let output = check_in(tmp.path(), &[".", "--fix"]);
+
+    assert_eq!(
+        stdout(&output),
+        "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+         Found 2 errors (1 fixed, 1 remaining).\n\
+         [*] 1 fixable with the `--fix` option.\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        stderr(&output).starts_with("error: Failed to write a.py: "),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN);
+    assert_eq!(read(tmp.path(), "b.py"), CHAIN_FIXED);
+}
+
+#[test]
+fn fix_keeps_the_permission_mode_of_the_file() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    set_mode(tmp.path(), "a.py", 0o755);
+    write(tmp.path(), "b.py", CHAIN);
+    set_mode(tmp.path(), "b.py", 0o640);
+
+    let output = check_in(tmp.path(), &[".", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN_FIXED);
+    assert_eq!(read(tmp.path(), "b.py"), CHAIN_FIXED);
+    let mode = |name: &str| {
+        fs::metadata(tmp.path().join(name))
+            .expect("the metadata is read")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    assert_eq!(mode("a.py"), 0o755);
+    assert_eq!(mode("b.py"), 0o640);
+}
+
+#[test]
+fn fix_leaves_no_other_file_in_the_directory() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    write(tmp.path(), "sub/b.py", CHAIN);
+    write(tmp.path(), "sub/c.py", "x = 1\n");
+
+    let output = check_in(tmp.path(), &[".", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(entries(tmp.path()), ["a.py", "sub"]);
+    assert_eq!(entries(&tmp.path().join("sub")), ["b.py", "c.py"]);
+}
+
+#[test]
+fn a_failed_write_leaves_no_other_file_in_the_directory() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    set_mode(tmp.path(), "a.py", 0o444);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(entries(tmp.path()), ["a.py"]);
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN);
+}
+
+#[test]
+fn a_failed_write_keeps_the_read_only_mode_and_the_inode() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    set_mode(tmp.path(), "a.py", 0o444);
+    let before = inode(tmp.path(), "a.py");
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(inode(tmp.path(), "a.py"), before);
+    let mode = fs::metadata(tmp.path().join("a.py"))
+        .expect("the metadata is read")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o444);
+}
+
+#[test]
+fn fix_replaces_the_file_instead_of_rewriting_it_in_place() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    let before = inode(tmp.path(), "a.py");
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN_FIXED);
+    assert_ne!(
+        inode(tmp.path(), "a.py"),
+        before,
+        "the file was written in place"
+    );
+}
+
+#[test]
+fn a_handle_opened_before_the_fix_still_reads_the_old_text() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    let mut old = fs::File::open(tmp.path().join("a.py")).expect("the file is opened");
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(read(tmp.path(), "a.py"), CHAIN_FIXED);
+    old.seek(SeekFrom::Start(0)).expect("the handle is rewound");
+    let mut text = String::new();
+    old.read_to_string(&mut text).expect("the handle is read");
+    assert_eq!(text, CHAIN, "the old file was modified");
+}
+
+#[test]
+fn fix_of_a_symlink_keeps_the_link_and_fixes_its_target() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "real/target.py", CHAIN);
+    fs::create_dir(tmp.path().join("links")).expect("the directory is created");
+    symlink("../real/target.py", tmp.path().join("links/link.py")).expect("the link is created");
+
+    let output = check_in(tmp.path(), &["links/link.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    let meta = fs::symlink_metadata(tmp.path().join("links/link.py")).expect("the link exists");
+    assert!(meta.file_type().is_symlink(), "the link was replaced");
+    assert_eq!(
+        fs::read_link(tmp.path().join("links/link.py")).expect("the link is read"),
+        Path::new("../real/target.py")
+    );
+    assert_eq!(read(tmp.path(), "real/target.py"), CHAIN_FIXED);
+    assert_eq!(entries(&tmp.path().join("links")), ["link.py"]);
+    assert_eq!(entries(&tmp.path().join("real")), ["target.py"]);
+}
+
+#[test]
+fn fix_of_a_symlink_replaces_the_target_file_not_the_link() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "target.py", CHAIN);
+    symlink("target.py", tmp.path().join("link.py")).expect("the link is created");
+    let before = inode(tmp.path(), "target.py");
+
+    let output = check_in(tmp.path(), &["link.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(read(tmp.path(), "link.py"), CHAIN_FIXED);
+    assert_ne!(
+        inode(tmp.path(), "target.py"),
+        before,
+        "the target was written in place"
+    );
+    assert_eq!(entries(tmp.path()), ["link.py", "target.py"]);
+}
+
 // Line endings and indentation
 
 #[test]
@@ -426,6 +705,40 @@ fn fix_of_a_tab_indented_file_indents_with_tabs() {
     let fixed = read(tmp.path(), "a.py");
     assert_eq!(fixed, INDENTED_CHAIN_FIXED.replace("    ", "\t"));
     assert!(!fixed.contains("  "), "spaces in {fixed:?}");
+}
+
+#[test]
+fn fix_of_a_tab_indented_chain_with_space_indented_bodies_inserts_the_unit_after_the_tab() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", TAB_THEN_SPACES);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(
+        stdout(&output),
+        "Found 2 errors (2 fixed, 0 remaining).\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(0));
+    assert_eq!(read(tmp.path(), "a.py"), TAB_THEN_SPACES_FIXED);
+}
+
+#[test]
+fn fix_of_a_tab_indented_chain_with_space_indented_bodies_gives_a_file_python_compiles() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", TAB_THEN_SPACES);
+    python_compiles(&tmp.path().join("a.py")).expect("the original compiles");
+
+    let output = check_in(tmp.path(), &["a.py", "--fix"]);
+
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    if let Err(err) = python_compiles(&tmp.path().join("a.py")) {
+        panic!(
+            "the fixed file does not compile: {err}\n{}",
+            read(tmp.path(), "a.py")
+        );
+    }
 }
 
 // Syntax errors

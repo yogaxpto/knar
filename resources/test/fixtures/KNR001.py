@@ -1134,3 +1134,80 @@ def membership_with_a_complex(status):
         return "middle"
     elif status in (5, 6):
         return "high"
+
+
+# Reported, safe fix: dotted values written in parentheses are the same `case` pattern as without them.
+
+
+def parenthesised_dotted_values(status):
+    # expect: KNR001
+    if status == (Color).RED:
+        return "red"
+    elif status == (mod.Color).GREEN:
+        return "green"
+    elif status == mod.Color.BLUE:
+        return "blue"
+    else:
+        return "other"
+
+
+# Reported, safe fix: indentation made of tabs, or of a tab followed by spaces.
+
+
+def tab_indented_chain(status):
+	# expect: KNR001
+	if status == 1:
+		return "one"
+	elif status == 2:
+		return "two"
+	else:
+		return "other"
+
+
+def tab_then_spaces_indented_chain(status):
+	# expect: KNR001
+	if status == 1:
+	    return "one"
+	elif status == 2:
+	    return "two"
+	else:
+	    return "other"
+
+
+def tab_indented_chain_with_a_comment_at_column_zero(status):
+	# expect: KNR001
+	if status == 1:
+# a comment that starts at column 0
+		return "one"
+	elif status == 2:
+		return "two"
+	else:
+		return "other"
+
+
+# Reported, no fix: a form feed in the indentation of a body line, and a body line that does not
+# start with the indentation of the `if`.
+
+
+def form_feed_in_a_body_line(status):
+    # expect: KNR001
+    if status == 1:
+        result = "one"
+        result += "!"
+        return result
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+
+
+def bracket_continuation_at_column_zero(status):
+    # expect: KNR001
+    if status == 1:
+        return [
+"one",
+        ]
+    elif status == 2:
+        return "two"
+    else:
+        return "other"

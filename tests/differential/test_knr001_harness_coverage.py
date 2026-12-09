@@ -4,14 +4,18 @@ Everything here is derived from the fixture and from knar's own json output, nev
 of names written by hand.
 """
 
+import ast
 import importlib
+import io
 import math
 import types
 
 import pytest
 from hypothesis import find, settings
 from knr001_harness import (
+    FIXTURE,
     EnumRef,
+    _fixture_lines,
     arguments_for,
     diagnostic_lines,
     expect_cases,
@@ -63,6 +67,23 @@ def function_in(module, source):
     scratch = {}
     exec(source, scratch)  # noqa: S102 - a tiny function body written in this file
     return types.FunctionType(scratch["f"].__code__, module.__dict__)
+
+
+def test_the_harness_numbers_the_fixture_lines_as_python_does():
+    # Python breaks lines only at \n, \r\n and \r: universal newlines, as `ast` line numbers.
+    text = FIXTURE.read_text(encoding="utf-8")
+    python_lines = io.StringIO(text, newline=None).readlines()
+    lines = _fixture_lines()
+    functions = [node for node in ast.parse(text).body if isinstance(node, ast.FunctionDef)]
+
+    misnumbered = {
+        function.name: lines[function.lineno - 1]
+        for function in functions
+        if not lines[function.lineno - 1].startswith(f"def {function.name}(")
+    }
+
+    assert misnumbered == {}
+    assert len(lines) == len(python_lines)
 
 
 def test_every_function_knar_fixes_with_a_safe_fix_is_in_the_differential_test():

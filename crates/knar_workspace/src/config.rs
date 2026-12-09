@@ -25,59 +25,175 @@ pub enum ConfigError {
     RequiresPython { path: PathBuf, value: String },
 }
 
+/// One clause of a specifier set, reduced to what decides which minor versions it allows.
+#[derive(Debug, Clone, Copy)]
+enum Clause {
+    /// A lower bound: `>=`, `>`, `~=`, `==` or `===`.
+    Lower(PythonVersion),
+    /// `<` or `<=`: allows the minors below `limit`, and `limit` itself when some release of it
+    /// satisfies the clause (`at_limit`: `<=`, or `<` with a version that has a non-zero part after
+    /// the minor, as in `<3.10.1`).
+    Upper {
+        limit: PythonVersion,
+        at_limit: bool,
+    },
+    /// `!=3.10.*`: every release of that minor is excluded.
+    NotMinor(PythonVersion),
+    /// `!=3.*`: every release of that major is excluded.
+    NotMajor(u8),
+    /// `!=` of one release (`!=3.10`, `!=3.10.1.*`): no minor is excluded as a whole.
+    Unrestricted,
+}
+
+impl Clause {
+    /// The lower bound this clause gives, if it is one.
+    fn lower_bound(self) -> Option<PythonVersion> {
+        match self {
+            Self::Lower(version) => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Whether some release of the minor `at` satisfies this clause.
+    fn allows(self, at: PythonVersion) -> bool {
+        match self {
+            Self::Lower(version) => at >= version,
+            Self::Upper { limit, at_limit } => at < limit || (at == limit && at_limit),
+            Self::NotMinor(version) => at != version,
+            Self::NotMajor(major) => at.major != major,
+            Self::Unrestricted => true,
+        }
+    }
+}
+
+/// A version as written in a clause.
+struct ParsedVersion {
+    /// Major.minor; a missing minor is 0.
+    version: PythonVersion,
+    /// How many dot-separated components were written.
+    components: usize,
+    /// Whether a component after the minor is non-zero.
+    has_release_part: bool,
+}
+
 /// The lower bound, as major.minor, of a PEP 440 specifier set such as `>=3.8, <4`.
 ///
-/// The result is the highest lower bound of all clauses, `None` when no clause gives one (`<4`,
-/// an empty value). A version with only a major (`>=3`) means `3.0`. `>` gives the same bound as
-/// `>=`.
+/// The result is the highest lower bound of all clauses. A version with only a major (`>=3`)
+/// means `3.0`. `>` gives the same bound as `>=`.
+///
+/// When no clause gives a lower bound (`<4`, `<3.10`, an empty value), the specifier is judged
+/// against `default`, the target version knar uses without a configured one. It gives `None` when
+/// the specifier allows `default` or a later version. Otherwise it gives the highest minor of
+/// `default.major` below `default` that the specifier allows, or `<major>.0` when it allows none.
+/// A minor is allowed when some release of it satisfies every clause: `<3.10.1` allows 3.10,
+/// `<3.10` and `<3.10.0` do not, `!=3.10.*` excludes 3.10 and `!=3.10` does not.
 ///
 /// # Errors
 ///
 /// Returns [`InvalidRequiresPython`] holding the whole value when a clause has an unknown or
 /// missing operator, a malformed version, a version component above 255, or is empty.
-pub fn parse_requires_python(value: &str) -> Result<Option<PythonVersion>, InvalidRequiresPython> {
+pub fn parse_requires_python(
+    value: &str,
+    default: PythonVersion,
+) -> Result<Option<PythonVersion>, InvalidRequiresPython> {
     if value.trim().is_empty() {
         return Ok(None);
     }
     let invalid = || InvalidRequiresPython(value.to_string());
-    let mut bound = None;
-    for clause in value.split(',') {
-        let clause_bound = parse_clause(clause.trim()).ok_or_else(invalid)?;
-        bound = bound.max(clause_bound);
+    let clauses = value
+        .split(',')
+        .map(|clause| parse_clause(clause.trim()))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(invalid)?;
+    if let Some(bound) = clauses
+        .iter()
+        .filter_map(|clause| clause.lower_bound())
+        .max()
+    {
+        return Ok(Some(bound));
     }
-    Ok(bound)
+    let allows = |major: u8, minor: u8| {
+        let at = PythonVersion { major, minor };
+        clauses.iter().all(|clause| clause.allows(at))
+    };
+    let allows_default_or_later = (default.minor..=u8::MAX)
+        .any(|minor| allows(default.major, minor))
+        || default
+            .major
+            .checked_add(1)
+            .is_some_and(|next| allows(next, 0));
+    if allows_default_or_later {
+        return Ok(None);
+    }
+    let minor = (0..default.minor)
+        .rev()
+        .find(|&minor| allows(default.major, minor))
+        .unwrap_or(0);
+    Ok(Some(PythonVersion {
+        major: default.major,
+        minor,
+    }))
 }
 
-/// One clause: `None` when invalid, `Some(lower bound)` otherwise.
-fn parse_clause(clause: &str) -> Option<Option<PythonVersion>> {
+/// One clause: `None` when invalid.
+fn parse_clause(clause: &str) -> Option<Clause> {
     const OPERATORS: [&str; 8] = ["===", "==", "~=", ">=", "<=", "!=", ">", "<"];
     let operator = OPERATORS
         .into_iter()
         .find(|operator| clause.starts_with(operator))?;
     let mut version = clause[operator.len()..].trim_start();
+    let mut wildcard = false;
     if matches!(operator, "==" | "!=")
         && let Some(stripped) = version.strip_suffix(".*")
     {
         version = stripped;
+        wildcard = true;
     }
-    let version = parse_version(version)?;
-    Some(matches!(operator, ">=" | "~=" | "==" | "===" | ">").then_some(version))
+    let parsed = parse_version(version)?;
+    let version = parsed.version;
+    Some(match operator {
+        "<" => Clause::Upper {
+            limit: version,
+            at_limit: parsed.has_release_part,
+        },
+        "<=" => Clause::Upper {
+            limit: version,
+            at_limit: true,
+        },
+        "!=" if wildcard && parsed.components == 1 => Clause::NotMajor(version.major),
+        "!=" if wildcard && parsed.components == 2 => Clause::NotMinor(version),
+        "!=" => Clause::Unrestricted,
+        _ => Clause::Lower(version),
+    })
 }
 
 /// `\d+(\.\d+)*` as major.minor, each component fitting `u8`; a missing minor is 0.
-fn parse_version(version: &str) -> Option<PythonVersion> {
-    let mut components = version.split('.').map(|component| {
+fn parse_version(version: &str) -> Option<ParsedVersion> {
+    let mut parsed = version.split('.').map(|component| {
         if component.is_empty() || !component.bytes().all(|byte| byte.is_ascii_digit()) {
             return None;
         }
         component.parse::<u8>().ok()
     });
-    let major = components.next()??;
-    let minor = components.next().unwrap_or(Some(0))?;
-    for rest in components {
-        rest?;
+    let major = parsed.next()??;
+    let mut components = 1;
+    let minor = match parsed.next() {
+        Some(minor) => {
+            components += 1;
+            minor?
+        }
+        None => 0,
+    };
+    let mut has_release_part = false;
+    for rest in parsed {
+        components += 1;
+        has_release_part |= rest? != 0;
     }
-    Some(PythonVersion { major, minor })
+    Some(ParsedVersion {
+        version: PythonVersion { major, minor },
+        components,
+        has_release_part,
+    })
 }
 
 /// The lower bound of `[project].requires-python` in the nearest `pyproject.toml`.
@@ -87,13 +203,18 @@ fn parse_version(version: &str) -> Option<PythonVersion> {
 /// file named `pyproject.toml`. That file wins even when it has no `requires-python`.
 ///
 /// Returns `Ok(None)` when no `pyproject.toml` exists up the tree, the nearest one has no
-/// `[project].requires-python`, or the specifier has no lower bound.
+/// `[project].requires-python`, or the specifier has no lower bound and allows `default` or a later
+/// version. A specifier with no lower bound that allows nothing from `default` up gives the highest
+/// version it allows below `default` (see [`parse_requires_python`]).
 ///
 /// # Errors
 ///
 /// Returns [`ConfigError`] when the nearest `pyproject.toml` cannot be read, is not valid TOML, or
 /// its `requires-python` is not a valid specifier set.
-pub fn requires_python(dir: &Path) -> Result<Option<PythonVersion>, ConfigError> {
+pub fn requires_python(
+    dir: &Path,
+    default: PythonVersion,
+) -> Result<Option<PythonVersion>, ConfigError> {
     let dir = absolute(dir).map_err(|error| ConfigError::Read {
         path: dir.to_path_buf(),
         message: error.to_string(),
@@ -101,7 +222,7 @@ pub fn requires_python(dir: &Path) -> Result<Option<PythonVersion>, ConfigError>
     for candidate in dir.ancestors() {
         let path = candidate.join("pyproject.toml");
         if fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
-            return read_requires_python(&path);
+            return read_requires_python(&path, default);
         }
     }
     Ok(None)
@@ -126,7 +247,10 @@ fn absolute(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn read_requires_python(path: &Path) -> Result<Option<PythonVersion>, ConfigError> {
+fn read_requires_python(
+    path: &Path,
+    default: PythonVersion,
+) -> Result<Option<PythonVersion>, ConfigError> {
     let content = fs::read_to_string(path).map_err(|error| ConfigError::Read {
         path: path.to_path_buf(),
         message: error.to_string(),
@@ -151,7 +275,7 @@ fn read_requires_python(path: &Path) -> Result<Option<PythonVersion>, ConfigErro
     let Some(specifier) = value.as_str() else {
         return Err(invalid(value.type_str().to_string()));
     };
-    parse_requires_python(specifier).map_err(|_| invalid(specifier.to_string()))
+    parse_requires_python(specifier, default).map_err(|_| invalid(specifier.to_string()))
 }
 
 #[cfg(test)]
@@ -220,7 +344,7 @@ mod tests {
         ];
         for (value, expected) in cases {
             assert_eq!(
-                parse_requires_python(value),
+                parse_requires_python(value, PythonVersion::PY310),
                 Ok(*expected),
                 "requires-python {value:?}"
             );
@@ -250,11 +374,92 @@ mod tests {
         ];
         for value in values {
             assert_eq!(
-                parse_requires_python(value),
+                parse_requires_python(value, PythonVersion::PY310),
                 Err(InvalidRequiresPython(value.to_string())),
                 "requires-python {value:?}"
             );
         }
+    }
+
+    // parse_requires_python: no lower bound, the default (3.10) decides
+
+    fn parse_with_default(value: &str) -> Option<PythonVersion> {
+        parse_requires_python(value, PythonVersion::PY310).expect("a valid specifier set")
+    }
+
+    #[test]
+    fn an_upper_bound_below_the_default_gives_the_highest_allowed_minor() {
+        assert_eq!(parse_with_default("<3.10"), Some(PythonVersion::PY39));
+    }
+
+    #[test]
+    fn an_inclusive_upper_bound_below_the_default_is_that_minor() {
+        assert_eq!(parse_with_default("<=3.9"), Some(PythonVersion::PY39));
+    }
+
+    #[test]
+    fn an_inclusive_upper_bound_of_3_8_gives_3_8() {
+        assert_eq!(parse_with_default("<=3.8"), Some(PythonVersion::PY38));
+    }
+
+    #[test]
+    fn an_excluded_default_minor_with_a_bound_above_it_gives_the_minor_below() {
+        assert_eq!(
+            parse_with_default("!=3.10.*,<3.11"),
+            Some(PythonVersion::PY39)
+        );
+    }
+
+    #[test]
+    fn an_upper_bound_with_a_patch_of_the_default_still_allows_the_default() {
+        assert_eq!(parse_with_default("<3.10.1"), None);
+    }
+
+    #[test]
+    fn an_upper_bound_of_the_next_major_allows_the_default() {
+        assert_eq!(parse_with_default("<4"), None);
+    }
+
+    #[test]
+    fn excluding_only_the_default_minors_releases_allows_a_later_minor() {
+        assert_eq!(parse_with_default("!=3.10.*"), None);
+    }
+
+    #[test]
+    fn excluding_one_release_of_the_default_minor_still_allows_it() {
+        assert_eq!(parse_with_default("!=3.10"), None);
+    }
+
+    #[test]
+    fn a_lower_bound_wins_over_an_upper_bound_below_the_default() {
+        assert_eq!(parse_with_default(">=3.8,<3.10"), Some(PythonVersion::PY38));
+    }
+
+    #[test]
+    fn a_lower_bound_above_the_default_is_returned_as_is() {
+        assert_eq!(parse_with_default(">=3.12"), Some(PythonVersion::PY312));
+    }
+
+    #[test]
+    fn an_upper_bound_of_3_10_0_excludes_the_default_minor() {
+        assert_eq!(parse_with_default("<3.10.0"), Some(PythonVersion::PY39));
+    }
+
+    #[test]
+    fn a_specifier_that_allows_no_3_x_gives_3_0() {
+        assert_eq!(parse_with_default("<3.0"), Some(PY30));
+    }
+
+    #[test]
+    fn the_default_is_a_parameter_not_a_constant() {
+        assert_eq!(
+            parse_requires_python("<3.12", PythonVersion::PY312),
+            Ok(Some(PythonVersion::PY311))
+        );
+        assert_eq!(
+            parse_requires_python("<3.12", PythonVersion::PY310),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -283,7 +488,7 @@ mod tests {
     }
 
     fn requires(dir: &Path) -> Option<PythonVersion> {
-        requires_python(dir).expect("requires-python is read")
+        requires_python(dir, PythonVersion::PY310).expect("requires-python is read")
     }
 
     const PYPROJECT_38: &str = "[project]\nname = \"demo\"\nrequires-python = \">=3.8\"\n";
@@ -307,6 +512,13 @@ mod tests {
         let root = project();
         write_pyproject(root.path(), "[project]\nrequires-python = \"<4\"\n");
         assert_eq!(requires(root.path()), None);
+    }
+
+    #[test]
+    fn a_specifier_below_the_default_with_no_lower_bound_gives_the_highest_allowed_minor() {
+        let root = project();
+        write_pyproject(root.path(), "[project]\nrequires-python = \"<3.10\"\n");
+        assert_eq!(requires(root.path()), Some(PythonVersion::PY39));
     }
 
     #[test]
@@ -369,7 +581,8 @@ mod tests {
     fn invalid_toml_is_a_toml_error_that_starts_with_the_path() {
         let root = project();
         let path = write_pyproject(root.path(), "[project\nrequires-python = \n");
-        let error = requires_python(root.path()).expect_err("the TOML is invalid");
+        let error =
+            requires_python(root.path(), PythonVersion::PY310).expect_err("the TOML is invalid");
         match &error {
             ConfigError::Toml { path: reported, .. } => assert_eq!(reported, &path),
             other => panic!("expected ConfigError::Toml, got {other:?}"),
@@ -389,7 +602,8 @@ mod tests {
         write_pyproject(root.path(), PYPROJECT_38);
         let inner = root.path().join("inner");
         write_pyproject(&inner, "not = [valid");
-        let error = requires_python(&inner).expect_err("the nearest TOML is invalid");
+        let error =
+            requires_python(&inner, PythonVersion::PY310).expect_err("the nearest TOML is invalid");
         assert!(matches!(error, ConfigError::Toml { .. }), "{error:?}");
     }
 
@@ -397,7 +611,8 @@ mod tests {
     fn a_requires_python_that_is_not_a_string_is_an_error() {
         let root = project();
         let path = write_pyproject(root.path(), "[project]\nrequires-python = 3.10\n");
-        let error = requires_python(root.path()).expect_err("a float is not a specifier");
+        let error = requires_python(root.path(), PythonVersion::PY310)
+            .expect_err("a float is not a specifier");
         match &error {
             ConfigError::RequiresPython {
                 path: reported,
@@ -420,7 +635,8 @@ mod tests {
     fn an_invalid_specifier_is_an_error_carrying_the_raw_string() {
         let root = project();
         let path = write_pyproject(root.path(), "[project]\nrequires-python = \"3.10\"\n");
-        let error = requires_python(root.path()).expect_err("`3.10` has no operator");
+        let error =
+            requires_python(root.path(), PythonVersion::PY310).expect_err("`3.10` has no operator");
         match &error {
             ConfigError::RequiresPython {
                 path: reported,

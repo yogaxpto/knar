@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
@@ -90,7 +91,7 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
             if versions.contains_key(&dir) || failed_dirs.contains(&dir) {
                 continue;
             }
-            match knar_workspace::requires_python(&dir) {
+            match knar_workspace::requires_python(&dir, DEFAULT_TARGET_VERSION) {
                 Ok(version) => {
                     versions.insert(dir, version);
                 }
@@ -247,7 +248,13 @@ fn process_file(
                 report.diff = Some((display.clone(), unified_diff(&display, &source, &new)))
             }
             _ => {
-                if let Err(err) = fs::write(path, &new) {
+                if let Err(err) = write_atomically(path, &new) {
+                    // Nothing was written: the file keeps its findings and none is fixed.
+                    let map = SourceMap::new(&source);
+                    report.findings = lint_source(path, &source, settings)
+                        .into_iter()
+                        .map(|diagnostic| to_finding(&display, &map, diagnostic))
+                        .collect();
                     report
                         .errors
                         .push(format!("Failed to write {display}: {err}"));
@@ -261,6 +268,26 @@ fn process_file(
         report.findings.clear();
     }
     Ok(report)
+}
+
+/// Replaces the file at `path` with `text` all at once: the text goes to a temporary file in the
+/// same directory, which takes the permissions of the original and is renamed over it. A symlink
+/// stays a link and its target is replaced. On an error the original is unchanged and no
+/// temporary file is left behind.
+fn write_atomically(path: &Path, text: &str) -> io::Result<()> {
+    let target = fs::canonicalize(path)?;
+    // A file that cannot be written is an error, as with an in-place write. This does not
+    // truncate it.
+    fs::OpenOptions::new().write(true).open(&target)?;
+    let permissions = fs::metadata(&target)?.permissions();
+    let dir = target.parent().unwrap_or(Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(text.as_bytes())?;
+    temp.as_file().set_permissions(permissions)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// The unified diff of one file.

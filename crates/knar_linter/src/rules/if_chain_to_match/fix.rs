@@ -1,9 +1,11 @@
 //! The text of the `match` statement that replaces a reported chain, and the body checks that
 //! decide whether that rewrite is exact.
 //!
-//! The rewrite slices every body out of the source and puts one indent unit in front of each of
-//! its lines, so it is only exact when that changes nothing but the indentation: a multi-line
-//! string literal would change its value, which is why such a chain gets no fix.
+//! The rewrite slices every body out of the source and inserts one indent unit after the `if`'s
+//! indentation on each of its lines, so it is only exact when that changes nothing but the
+//! indentation: a multi-line string literal would change its value, which is why such a chain gets
+//! no fix, and neither does a chain whose indentation a form feed resets or whose tabs and spaces
+//! would not keep their relative depth.
 
 use knar_python::ast::visitor::source_order::{
     SourceOrderVisitor, TraversalSignal, walk_f_string, walk_t_string,
@@ -18,9 +20,15 @@ use super::{Arm, IfChain};
 /// The indent unit of a chain whose first body is on its header line, and so shows none.
 const DEFAULT_UNIT: &str = "    ";
 
+/// The width Python gives a tab when it measures an indentation.
+const TAB_STOP: usize = 8;
+
 /// The source of the `match` statement that replaces `stmt`, or `None` when the rewrite would not
 /// be exact: a comment in a header, a multi-line string in a body, a pattern spanning lines, an
-/// `if` that does not start its line, or a body whose indentation does not extend the `if`'s.
+/// `if` that does not start its line, a body whose indentation does not extend the `if`'s, a form
+/// feed in the indentation of a line of the chain, a line that does not start with the `if`'s
+/// indentation (a comment-only line apart), or tab-indented lines under a unit whose width is not
+/// a multiple of a tab stop.
 pub(super) fn match_text(
     stmt: &StmtIf,
     chain: &IfChain,
@@ -46,6 +54,14 @@ pub(super) fn match_text(
         return None;
     }
 
+    if lines_with_endings(&source[stmt.range()])
+        .into_iter()
+        .skip(1)
+        .any(|line| leading_whitespace(line).contains('\x0c'))
+    {
+        return None;
+    }
+
     let if_indent = line_indent(source, stmt.start())?;
     let unit = indent_unit(&chain.arms, source, if_indent)?;
     let newline = find_newline(source).map_or("\n", |(_, ending)| ending.as_str());
@@ -64,12 +80,17 @@ pub(super) fn match_text(
             let patterns: Vec<&str> = arm
                 .patterns
                 .iter()
-                .map(|pattern| &source[pattern.range])
+                .map(|pattern| {
+                    pattern
+                        .canonical
+                        .as_deref()
+                        .unwrap_or(&source[pattern.range])
+                })
                 .collect();
             text.push_str(&patterns.join(" | "));
         }
         text.push(':');
-        reindent(segment, unit, &mut text);
+        reindent(segment, if_indent, unit, &mut text)?;
     }
     Some(text)
 }
@@ -141,10 +162,33 @@ fn indent_unit<'s>(arms: &[Arm], source: &'s str, if_indent: &str) -> Option<&'s
     (!unit.is_empty()).then_some(unit)
 }
 
-/// Appends `segment` with one `unit` in front of every line but its first. A line that is blank
-/// and ends with a line ending is left alone; the last line, which has no line ending, is the
-/// indentation of the next keyword and gets the unit too.
-fn reindent(segment: &str, unit: &str, out: &mut String) {
+/// The blanks (space, tab, form feed) a line starts with.
+fn leading_whitespace(line: &str) -> &str {
+    let end = line
+        .find(|c| !matches!(c, ' ' | '\t' | '\x0c'))
+        .unwrap_or(line.len());
+    &line[..end]
+}
+
+/// The column the text `indent` of spaces and tabs ends at; a tab moves to the next tab stop.
+fn column(indent: &str) -> usize {
+    indent.chars().fold(0, |column, c| {
+        if c == '\t' {
+            (column / TAB_STOP + 1) * TAB_STOP
+        } else {
+            column + 1
+        }
+    })
+}
+
+/// Appends `segment` with one `unit` inserted after `if_indent` on every line but its first. A line
+/// that is blank and ends with a line ending is left alone, and a comment-only line that does not
+/// start with `if_indent` gets the unit in front. The last line, which has no line ending, is the
+/// indentation of the next keyword and gets the unit too. `None` when a line does not start with
+/// `if_indent`, or when a tab after `if_indent` would no longer reach the same depth below the
+/// `match` because the unit is not a whole number of tab stops wide.
+fn reindent(segment: &str, if_indent: &str, unit: &str, out: &mut String) -> Option<()> {
+    let shift = column(&format!("{if_indent}{unit}")) - column(if_indent);
     let mut lines = lines_with_endings(segment).into_iter();
     if let Some(first) = lines.next() {
         out.push_str(first);
@@ -152,11 +196,23 @@ fn reindent(segment: &str, unit: &str, out: &mut String) {
     for line in lines {
         let content = line.trim_end_matches(['\r', '\n']);
         let terminated = content.len() != line.len();
-        if !(terminated && content.trim().is_empty()) {
+        if terminated && content.trim().is_empty() {
+            out.push_str(line);
+        } else if let Some(rest) = line.strip_prefix(if_indent) {
+            if leading_whitespace(rest).contains('\t') && !shift.is_multiple_of(TAB_STOP) {
+                return None;
+            }
+            out.push_str(if_indent);
             out.push_str(unit);
+            out.push_str(rest);
+        } else if content.trim_start().starts_with('#') {
+            out.push_str(unit);
+            out.push_str(line);
+        } else {
+            return None;
         }
-        out.push_str(line);
     }
+    Some(())
 }
 
 /// The lines of `text`, each with its line ending (`\n`, `\r\n` or `\r`); the last one is the text

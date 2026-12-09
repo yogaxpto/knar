@@ -62,3 +62,9 @@ expression: "render(FIXTURE, &diagnostics)"
 1111:5-1111:28 KNR001 Convert `if`/`elif` chain on `status` to `match`
 1121:5-1121:27 KNR001 Convert `if`/`elif` chain on `status` to `match`
 1131:5-1131:26 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1144:5-1144:30 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1159:2-1159:17 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1169:2-1169:17 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1179:2-1179:17 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1194:5-1194:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1206:5-1206:20 KNR001 Convert `if`/`elif` chain on `status` to `match`

@@ -11,6 +11,7 @@ import atexit
 import enum
 import functools
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -77,7 +78,10 @@ def _fixture_text() -> str:
 
 @functools.cache
 def _fixture_lines() -> tuple[str, ...]:
-    return tuple(_fixture_text().splitlines())
+    # Numbered as Python and `ast` number them: `str.splitlines` also breaks at `\x0c`, `\x85`
+    # and other separators, universal newlines only at `\n`, `\r\n` and `\r`.
+    lines = io.StringIO(_fixture_text(), newline=None)
+    return tuple(line.removesuffix("\n") for line in lines)
 
 
 @functools.cache

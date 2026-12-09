@@ -608,6 +608,74 @@ fn the_flag_below_310_overrides_a_newer_pyproject() {
     assert_clean(&output);
 }
 
+// requires-python without a lower bound
+
+#[test]
+fn requires_python_below_310_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<3.10"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn requires_python_up_to_39_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<=3.9"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn requires_python_excluding_310_below_311_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("!=3.10.*, <3.11"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn requires_python_below_4_still_reports() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<4"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_excluding_310_only_still_reports() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("!=3.10.*"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_below_3101_still_reports() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<3.10.1"));
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
 // Config errors
 
 #[test]

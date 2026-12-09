@@ -61,9 +61,12 @@ pub(crate) struct Arm {
 /// A compared value, as the `case` pattern that would replace the comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CasePattern {
-    /// The source of the compared value, sliced verbatim into the case: `200`, `-2.5`, `"a"`,
-    /// `Color.RED`, `None`.
+    /// The source range of the compared value: `200`, `-2.5`, `"a"`, `Color.RED`, `None`. Its
+    /// text is sliced verbatim into the case, unless `canonical` is set.
     pub range: TextRange,
+    /// The text of a [`PatternKind::Value`] in the case: its dotted name without the parentheses
+    /// or blanks the source may hold (`(C).A` is `C.A`).
+    pub canonical: Option<String>,
     pub kind: PatternKind,
 }
 
@@ -357,6 +360,7 @@ fn value_pattern(value: &Expr, source: &str) -> Option<(CasePattern, ValueKey)> 
         (Expr::Attribute(_), Some(text)) => Some((
             CasePattern {
                 range: value.range(),
+                canonical: Some(text.clone()),
                 kind: PatternKind::Value,
             },
             ValueKey::Dotted(text),
@@ -375,6 +379,7 @@ fn singleton_pattern(value: &Expr) -> Option<(CasePattern, ValueKey)> {
     Some((
         CasePattern {
             range: value.range(),
+            canonical: None,
             kind: PatternKind::Singleton,
         },
         ValueKey::Singleton(name),
@@ -403,6 +408,7 @@ fn literal_pattern(value: &Expr, source: &str) -> Option<(CasePattern, ValueKey)
     Some((
         CasePattern {
             range: value.range(),
+            canonical: None,
             kind: PatternKind::Literal,
         },
         key,
@@ -547,7 +553,7 @@ mod tests {
 
     use super::PatternKind::{Literal, Singleton, Value};
     use super::{IfChain, NoFixReason, PatternKind, Verdict, analyze};
-    use crate::{LinterSettings, Rule, SourceMap, lint_source};
+    use crate::{FixResult, LinterSettings, Rule, SourceMap, fix_source, lint_source};
 
     // Helpers
 
@@ -3283,6 +3289,340 @@ else:
         assert_reported_without_a_fix(&source);
     }
 
+    // Parenthesised dotted values: the pattern is the canonical dotted text
+
+    #[test]
+    fn a_parenthesised_name_with_an_attribute_becomes_a_dotted_pattern() {
+        let source = text(
+            r#"
+if x == (C).A:
+    a()
+elif x == C.B:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case C.A:
+        a()
+    case C.B:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_parenthesised_dotted_name_with_an_attribute_becomes_one_dotted_pattern() {
+        let source = text(
+            r#"
+if x == (C.D).E:
+    a()
+elif x == C.D.F:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case C.D.E:
+        a()
+    case C.D.F:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    // Form feeds: a form feed in the indentation of a body line gets no fix at all
+
+    const FORM_FEED_CHAIN: &str = "\
+def f(x, y, log):
+    if x == 1:
+        if y:
+            log.append('a')
+\x0c            log.append('b')
+        log.append('c')
+    elif x == 2:
+        log.append(2)
+    else:
+        log.append(3)
+";
+
+    #[test]
+    fn a_form_feed_in_the_indentation_of_a_body_line_gives_no_fix() {
+        assert_reported_without_a_fix(FORM_FEED_CHAIN);
+    }
+
+    #[test]
+    fn a_form_feed_in_a_body_line_of_a_top_level_chain_gives_no_fix() {
+        let source = "\
+if x == 1:
+    a()
+\x0c    b()
+elif x == 2:
+    c()
+else:
+    d()
+";
+        assert_reported_without_a_fix(source);
+    }
+
+    #[test]
+    fn a_form_feed_in_a_later_arm_gives_no_fix() {
+        let source = "\
+if x == 1:
+    a()
+elif x == 2:
+    b()
+\x0c    c()
+else:
+    d()
+";
+        assert_reported_without_a_fix(source);
+    }
+
+    #[test]
+    fn a_chain_without_a_form_feed_next_to_one_with_a_form_feed_is_still_fixed() {
+        let plain = text(
+            r#"
+def g(x):
+    if x == 1:
+        return 1
+    elif x == 2:
+        return 2
+    else:
+        return 3
+"#,
+        );
+        let source = format!("{FORM_FEED_CHAIN}\n\n{plain}");
+        let expected_plain = text(
+            r#"
+def g(x):
+    match x:
+        case 1:
+            return 1
+        case 2:
+            return 2
+        case _:
+            return 3
+"#,
+        );
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
+        assert_eq!(diagnostics[0].fix, None);
+        let expected = format!("{FORM_FEED_CHAIN}\n\n{expected_plain}");
+        assert_rewrite_at(&source, 1, Applicability::Safe, &expected);
+    }
+
+    // Tabs and spaces mixed: the unit goes in after the indentation of the `if`
+
+    /// A test source with `»` standing for a tab.
+    fn tabs(raw: &str) -> String {
+        text(raw).replace('»', "\t")
+    }
+
+    #[test]
+    fn a_chain_indented_by_a_tab_with_bodies_by_a_tab_and_spaces_keeps_the_tab_first() {
+        let source = tabs(
+            r#"
+def f(x):
+»if x == 1:
+»    return 1
+»elif x == 2:
+»    return 2
+»else:
+»    return 3
+
+def g(x):
+»if x == 1:
+»    return 1
+»elif x == 2:
+»    return 2
+»else:
+»    return 3
+"#,
+        );
+        let expected = tabs(
+            r#"
+def f(x):
+»match x:
+»    case 1:
+»        return 1
+»    case 2:
+»        return 2
+»    case _:
+»        return 3
+
+def g(x):
+»if x == 1:
+»    return 1
+»elif x == 2:
+»    return 2
+»else:
+»    return 3
+"#,
+        );
+        assert_rewrite_at(&source, 0, Applicability::Safe, &expected);
+    }
+
+    #[test]
+    fn a_chain_indented_by_a_tab_with_nested_blocks_in_tabs_and_spaces_is_fixed_exactly() {
+        let source = tabs(
+            r#"
+def f(x, y):
+»if x == 1:
+»    if y:
+»        return 1
+»    return 2
+»elif x == 2:
+»    return 3
+»else:
+»    return 4
+"#,
+        );
+        let expected = tabs(
+            r#"
+def f(x, y):
+»match x:
+»    case 1:
+»        if y:
+»            return 1
+»        return 2
+»    case 2:
+»        return 3
+»    case _:
+»        return 4
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_indented_by_tabs_only_with_nested_blocks_is_fixed_exactly() {
+        let source = tabs(
+            r#"
+def f(x, y):
+»if x == 1:
+»»if y:
+»»»return 1
+»»return 2
+»elif x == 2:
+»»return 3
+»else:
+»»return 4
+"#,
+        );
+        let expected = tabs(
+            r#"
+def f(x, y):
+»match x:
+»»case 1:
+»»»if y:
+»»»»return 1
+»»»return 2
+»»case 2:
+»»»return 3
+»»case _:
+»»»return 4
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_comment_at_column_zero_in_a_tab_indented_body_is_kept_and_the_fix_applies() {
+        let source = tabs(
+            r#"
+def f(x):
+»if x == 1:
+# a comment at column 0
+»»return 1
+»elif x == 2:
+»»return 2
+»else:
+»»return 3
+"#,
+        );
+        let expected = tabs(
+            r#"
+def f(x):
+»match x:
+»»case 1:
+»# a comment at column 0
+»»»return 1
+»»case 2:
+»»»return 2
+»»case _:
+»»»return 3
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_body_line_that_does_not_start_with_the_indentation_of_the_if_gives_no_fix() {
+        let source = tabs(
+            r#"
+def f(x):
+»if x == 1:
+»»return [
+1,
+»»]
+»elif x == 2:
+»»return 2
+»else:
+»»return 3
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_bracket_continuation_at_column_zero_in_a_space_indented_chain_gives_no_fix() {
+        let source = text(
+            r#"
+def f(x):
+    if x == 1:
+        return [
+1,
+        ]
+    elif x == 2:
+        return 2
+    else:
+        return 3
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_tab_after_the_indentation_of_the_if_with_a_unit_that_is_not_a_multiple_of_eight_gives_no_fix()
+     {
+        let source = tabs(
+            r#"
+if x == 1:
+    if y:
+    »a()
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        assert_parses(&source);
+        assert_reported_without_a_fix(&source);
+    }
+
     // The fixture
 
     fn render(source: &str, diagnostics: &[Diagnostic]) -> String {
@@ -3422,5 +3762,118 @@ else:
             !applicabilities.contains(&Some(Applicability::Unsafe)),
             "KNR001 has no unsafe fix"
         );
+    }
+
+    // The guards over the fixture: the fixed output re-parses, a second fix changes nothing, and
+    // the fix keeps what it must keep
+
+    fn fix(source: &str) -> FixResult {
+        fix_source(
+            Path::new("KNR001.py"),
+            source,
+            &LinterSettings::default(),
+            false,
+        )
+    }
+
+    fn top_level_def_names(source: &str) -> Vec<&str> {
+        source
+            .lines()
+            .filter_map(|line| line.strip_prefix("def "))
+            .filter_map(|rest| rest.split('(').next())
+            .collect()
+    }
+
+    #[test]
+    fn the_fixture_parses() {
+        assert!(parse_module(FIXTURE).is_ok());
+    }
+
+    #[test]
+    fn the_fixed_fixture_parses() {
+        let result = fix(FIXTURE);
+
+        assert_eq!(result.introduced_syntax_error, None);
+        if let Err(error) = parse_module(&result.source) {
+            panic!("the fixed fixture does not parse: {error}");
+        }
+    }
+
+    #[test]
+    fn fixing_the_fixed_fixture_changes_nothing() {
+        let first = fix(FIXTURE);
+        assert!(first.fixed > 0);
+
+        let second = fix(&first.source);
+
+        assert_eq!(second.fixed, 0);
+        assert_eq!(second.source, first.source);
+        assert_eq!(second.introduced_syntax_error, None);
+    }
+
+    #[test]
+    fn the_fixed_fixture_contains_the_example_of_the_guide_indented_once() {
+        let result = fix(FIXTURE);
+        let indented: String = GUIDE_AFTER
+            .lines()
+            .map(|line| format!("    {line}\n"))
+            .collect();
+
+        assert!(result.fixed > 0);
+        assert!(
+            result.source.contains(&indented),
+            "the guide's `match` is missing from the fixed fixture"
+        );
+    }
+
+    #[test]
+    fn every_top_level_function_is_still_there_in_the_same_order() {
+        let result = fix(FIXTURE);
+
+        let before = top_level_def_names(FIXTURE);
+        assert!(!before.is_empty());
+        assert_eq!(top_level_def_names(&result.source), before);
+    }
+
+    #[test]
+    fn no_diagnostic_of_the_fixed_fixture_has_a_safe_fix() {
+        let result = fix(FIXTURE);
+
+        let safe: Vec<_> = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic
+                    .fix
+                    .iter()
+                    .any(|fix| fix.applicability() == Applicability::Safe)
+            })
+            .collect();
+        assert!(safe.is_empty(), "safe fixes left: {safe:?}");
+    }
+
+    #[test]
+    fn the_fixed_fixture_matches_its_snapshot() {
+        let result = fix(FIXTURE);
+
+        insta::assert_snapshot!("knr001_fixture_fixed", result.source);
+    }
+
+    #[test]
+    fn a_fixture_with_crlf_line_endings_is_fixed_to_crlf_only() {
+        let crlf = FIXTURE.replace('\n', "\r\n");
+
+        let result = fix(&crlf);
+
+        assert!(result.fixed > 0);
+        assert_eq!(result.introduced_syntax_error, None);
+        assert!(
+            !result.source.replace("\r\n", "").contains('\n'),
+            "a bare line feed is left in the fixed output"
+        );
+        assert!(result.source.contains("match status:\r\n"));
+        if let Err(error) = parse_module(&result.source) {
+            panic!("the fixed CRLF fixture does not parse: {error}");
+        }
     }
 }
