@@ -341,7 +341,7 @@ manifest-path = "crates/knar/Cargo.toml"
 ## 10. Roadmap
 
 **M0: Setup (day 1)**
-- [ ] Reserve the name: publish placeholder `0.0.0` on PyPI, and create the GitHub repo.
+- [x] Reserve the name: publish placeholder `0.0.0` on PyPI, and create the GitHub repo.
 - [x] Workspace skeleton, CI (fmt, clippy `-D warnings`, test), MIT license.
 
 **M1: Parse and walk**
