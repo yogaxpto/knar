@@ -1,0 +1,67 @@
+name: e2e (django suite)
+
+# Django's full test suite, run on the Django tree before and after knar fixes it: the result
+# must be the same (after --unsafe-fixes a difference is reported, not failed). The slowest
+# check knar has: it runs Django's suite three times. The fast knar checks on the same tree run
+# on every change in ci.yml (job e2e). This one runs on every push to main, and on a pull request
+# only when it changes something that decides what knar rewrites or how the fix is written:
+# any crate's source, the dependency pins, the corpus or the e2e tests. A pull request that
+# changes only docs, CI or tests elsewhere does not run it; main still does.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/**"
+      - "!crates/*/tests/**"
+      - "!crates/**/snapshots/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "tests/e2e/**"
+      - "tests/knar_cli.py"
+      - "tests/conftest.py"
+      - ".github/workflows/e2e-django-suite.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  django-suite:
+    name: e2e (django suite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p knar
+      # The corpus commit and minimum Python live only in tests/e2e/corpus.toml.
+      - id: corpus
+        run: python3 tests/e2e/e2e_corpus.py github-output >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: ${{ steps.corpus.outputs.path }}
+          key: knar-e2e-django-${{ steps.corpus.outputs.commit }}
+      # Installs the corpus's minimum Python and 3.14. Every step below names the
+      # corpus's minimum Python explicitly; python3.14 stays on PATH for the
+      # compile() check.
+      - uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.14
+            ${{ steps.corpus.outputs.python }}
+      - run: python${{ steps.corpus.outputs.python }} tests/e2e/e2e_corpus.py fetch
+      - run: python${{ steps.corpus.outputs.python }} -m pip install pytest hypothesis
+      - run: |
+          python${{ steps.corpus.outputs.python }} tests/e2e/e2e_corpus.py requirements > "$RUNNER_TEMP/django-requirements.txt"
+          python${{ steps.corpus.outputs.python }} -m pip install -r "$RUNNER_TEMP/django-requirements.txt"
+      - run: python${{ steps.corpus.outputs.python }} -m pytest -q -p no:cacheprovider tests/e2e -k django_suite
+        env:
+          KNAR_E2E: "1"
+          KNAR_BIN: target/release/knar

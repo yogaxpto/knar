@@ -311,11 +311,11 @@ Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept 
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
 6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.
-   - It lives in `tests/e2e/` (`test_rules_on_django.py`), runs in CI on every PR and push to `main`, and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary).
+   - It lives in `tests/e2e/` (`test_rules_on_django.py`) and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary). In CI it is split in two. The knar checks (everything except Django's suite, `-k 'not django_suite'`) run on every PR and push to `main` (`ci.yml`, job `e2e`). Django's full suite before and after the fix (`-k django_suite`, `e2e-django-suite.yml`) runs on every push to `main`, and on a PR only when it changes a crate's source, the dependency pins, the corpus or the e2e tests.
    - It checks that `knar check` neither crashes nor reports a syntax error CPython accepts, that the findings match the snapshot in `tests/e2e/snapshots/`, that `--diff` equals `--fix`, that every fixed file compiles on the corpus's minimum Python and on 3.14, that only files with a fixable finding change, that a second `--fix` is a no-op, and that Django's full test suite gives the same result before and after the fix.
    - It also runs `--fix --unsafe-fixes` on a second copy with the same checks. The safe-fixed tree must keep Django's suite result; the unsafe-fixed tree's result is reported, never failing the job.
    - Re-accept the snapshot with `KNAR_E2E_UPDATE=1`. To bump the corpus, edit the commit in `corpus.toml`, re-accept, and review the snapshot diff.
-   - It differs from the ecosystem run: the e2e test is a pass/fail correctness test on one pinned project, run on every change; the ecosystem run is a manual review of diffs and timings over several repositories before a release.
+   - It differs from the ecosystem run: the e2e test is a pass/fail correctness test on one pinned project, run in CI; the ecosystem run is a manual review of diffs and timings over several repositories before a release.
 
 ---
 

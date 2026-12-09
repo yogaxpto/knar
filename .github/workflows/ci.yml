@@ -86,15 +86,15 @@ jobs:
         env:
           KNAR_BIN: target/debug/knar
 
-  # End-to-end correctness of KNR001 and KNR002 on real code: knar checks and
-  # fixes the whole Django tree pinned in tests/e2e/corpus.toml, and Django's
-  # full test suite must give the same result before and after the fix (after
-  # --unsafe-fixes a difference is reported, not failed). The slowest job: it
-  # runs Django's full suite three times. Never narrowed to changed files.
+  # End-to-end checks of KNR001 and KNR002 on real code: knar checks and fixes the whole Django
+  # tree pinned in tests/e2e/corpus.toml (check, --diff, --fix, compile, stability, the findings
+  # snapshot and the py39 dispatch run). Runs on every change and takes seconds once Django is
+  # cached. Django's own test suite before and after the fix is the slow part: it runs in
+  # e2e-django-suite.yml, only when the code that decides what gets rewritten changes.
   e2e:
-    name: e2e (django)
+    name: e2e (knar on django)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
@@ -116,10 +116,8 @@ jobs:
             ${{ steps.corpus.outputs.python }}
       - run: python${{ steps.corpus.outputs.python }} tests/e2e/e2e_corpus.py fetch
       - run: python${{ steps.corpus.outputs.python }} -m pip install pytest hypothesis
-      - run: |
-          python${{ steps.corpus.outputs.python }} tests/e2e/e2e_corpus.py requirements > "$RUNNER_TEMP/django-requirements.txt"
-          python${{ steps.corpus.outputs.python }} -m pip install -r "$RUNNER_TEMP/django-requirements.txt"
-      - run: python${{ steps.corpus.outputs.python }} -m pytest -q -p no:cacheprovider tests/e2e
+      # Django's test requirements are not needed: only the suite tests use them.
+      - run: python${{ steps.corpus.outputs.python }} -m pytest -q -p no:cacheprovider tests/e2e -k 'not django_suite'
         env:
           KNAR_E2E: "1"
           KNAR_BIN: target/release/knar
