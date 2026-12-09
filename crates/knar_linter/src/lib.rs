@@ -9,11 +9,13 @@ use knar_python::source_file::LineIndex;
 use knar_python::trivia::CommentRanges;
 
 mod checker;
+mod fix;
 mod registry;
 mod rules;
 mod settings;
 
 pub use checker::{CheckOutcome, Checker};
+pub use fix::{FixResult, MAX_FIX_ITERATIONS, fix_source, fix_with};
 pub use knar_python::ast::PythonVersion;
 pub use registry::{FixAvailability, Rule};
 pub use settings::{DEFAULT_TARGET_VERSION, LinterSettings};
@@ -22,12 +24,7 @@ pub use settings::{DEFAULT_TARGET_VERSION, LinterSettings};
 /// start. A `.pyi` path parses as a stub, anything else as Python. Only the rules whose
 /// minimum Python version is at most the target version of `settings` run.
 pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<Diagnostic> {
-    let source_type = if path.extension().is_some_and(|ext| ext == "pyi") {
-        PySourceType::Stub
-    } else {
-        PySourceType::Python
-    };
-    let parsed = parse_unchecked_source(source, source_type);
+    let parsed = parse_unchecked_source(source, source_type_of(path));
     let mut diagnostics: Vec<Diagnostic> = parsed
         .errors()
         .iter()
@@ -46,6 +43,15 @@ pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<
     );
     diagnostics.sort_by_key(|diagnostic| diagnostic.range.start());
     diagnostics
+}
+
+/// How `path` parses: a `.pyi` path is a stub, anything else is Python.
+fn source_type_of(path: &Path) -> PySourceType {
+    if path.extension().is_some_and(|ext| ext == "pyi") {
+        PySourceType::Stub
+    } else {
+        PySourceType::Python
+    }
 }
 
 /// Offset to 1-based `Location`, built once per file.

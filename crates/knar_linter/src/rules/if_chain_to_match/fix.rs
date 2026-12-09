@@ -1,0 +1,229 @@
+//! The text of the `match` statement that replaces a reported chain, and the body checks that
+//! decide whether that rewrite is exact.
+//!
+//! The rewrite slices every body out of the source and puts one indent unit in front of each of
+//! its lines, so it is only exact when that changes nothing but the indentation: a multi-line
+//! string literal would change its value, which is why such a chain gets no fix.
+
+use knar_python::ast::visitor::source_order::{
+    SourceOrderVisitor, TraversalSignal, walk_f_string, walk_t_string,
+};
+use knar_python::ast::{AnyNodeRef, BytesLiteral, FString, Stmt, StmtIf, StringLiteral, TString};
+use knar_python::source_file::find_newline;
+use knar_python::text_size::{Ranged, TextRange, TextSize};
+use knar_python::trivia::CommentRanges;
+
+use super::{Arm, IfChain};
+
+/// The indent unit of a chain whose first body is on its header line, and so shows none.
+const DEFAULT_UNIT: &str = "    ";
+
+/// The source of the `match` statement that replaces `stmt`, or `None` when the rewrite would not
+/// be exact: a comment in a header, a multi-line string in a body, a pattern spanning lines, an
+/// `if` that does not start its line, or a body whose indentation does not extend the `if`'s.
+pub(super) fn match_text(
+    stmt: &StmtIf,
+    chain: &IfChain,
+    source: &str,
+    comment_ranges: &CommentRanges,
+) -> Option<String> {
+    if chain
+        .arms
+        .iter()
+        .any(|arm| comment_ranges.intersects(arm.header))
+    {
+        return None;
+    }
+    if bodies(stmt).any(|body| has_multi_line_string(body, source)) {
+        return None;
+    }
+    if chain
+        .arms
+        .iter()
+        .flat_map(|arm| &arm.patterns)
+        .any(|pattern| has_line_break(&source[pattern.range]))
+    {
+        return None;
+    }
+
+    let if_indent = line_indent(source, stmt.start())?;
+    let unit = indent_unit(&chain.arms, source, if_indent)?;
+    let newline = find_newline(source).map_or("\n", |(_, ending)| ending.as_str());
+
+    let mut text = format!("match {}:{newline}{if_indent}{unit}", chain.subject);
+    for (index, arm) in chain.arms.iter().enumerate() {
+        let end = chain
+            .arms
+            .get(index + 1)
+            .map_or(stmt.end(), |next| next.header.start());
+        let segment = &source[TextRange::new(arm.header.end(), end)];
+        text.push_str("case ");
+        if arm.patterns.is_empty() {
+            text.push('_');
+        } else {
+            let patterns: Vec<&str> = arm
+                .patterns
+                .iter()
+                .map(|pattern| &source[pattern.range])
+                .collect();
+            text.push_str(&patterns.join(" | "));
+        }
+        text.push(':');
+        reindent(segment, unit, &mut text);
+    }
+    Some(text)
+}
+
+/// The statements of each arm of `stmt`.
+pub(super) fn bodies(stmt: &StmtIf) -> impl Iterator<Item = &[Stmt]> {
+    std::iter::once(&stmt.body[..])
+        .chain(stmt.elif_else_clauses.iter().map(|clause| &clause.body[..]))
+}
+
+/// Whether a string, bytes, f-string or t-string literal part in `body` spans lines.
+pub(super) fn has_multi_line_string(body: &[Stmt], source: &str) -> bool {
+    let mut scan = MultiLineStrings {
+        source,
+        found: false,
+    };
+    scan.visit_body(body);
+    scan.found
+}
+
+/// Whether a backslash directly before a line ending sits in `range`, outside a comment.
+pub(super) fn has_line_continuation(
+    range: TextRange,
+    source: &str,
+    comment_ranges: &CommentRanges,
+) -> bool {
+    let text = &source[range];
+    text.match_indices('\\').any(|(index, _)| {
+        let after = &text.as_bytes()[index + 1..];
+        let at_line_end = after.starts_with(b"\n") || after.starts_with(b"\r");
+        let offset = range.start() + TextSize::of(&text[..index]);
+        at_line_end && !comment_ranges.intersects(TextRange::at(offset, TextSize::of('\\')))
+    })
+}
+
+/// Whether the first statement of `arm`'s body is on the line of its header colon.
+pub(super) fn body_on_header_line(arm: &Arm, source: &str) -> bool {
+    !has_line_break(&source[TextRange::new(arm.header.end(), arm.body.start())])
+}
+
+fn has_line_break(text: &str) -> bool {
+    text.contains(['\n', '\r'])
+}
+
+/// The indentation of the line `offset` is on, when only blanks come before `offset` on it.
+fn line_indent(source: &str, offset: TextSize) -> Option<&str> {
+    let before = &source[..usize::from(offset)];
+    let line_start = before.rfind(['\n', '\r']).map_or(0, |index| index + 1);
+    let indent = &before[line_start..];
+    indent
+        .chars()
+        .all(|c| c == ' ' || c == '\t')
+        .then_some(indent)
+}
+
+/// The indent unit: how much deeper the first body that starts on its own line is than the `if`.
+/// A chain with all bodies on their header lines shows none: tabs if the `if` is tab-indented,
+/// four spaces otherwise.
+fn indent_unit<'s>(arms: &[Arm], source: &'s str, if_indent: &str) -> Option<&'s str> {
+    let Some(arm) = arms.iter().find(|arm| !body_on_header_line(arm, source)) else {
+        return Some(if if_indent.contains('\t') {
+            "\t"
+        } else {
+            DEFAULT_UNIT
+        });
+    };
+    let body_indent = line_indent(source, arm.body.start())?;
+    let unit = body_indent.strip_prefix(if_indent)?;
+    (!unit.is_empty()).then_some(unit)
+}
+
+/// Appends `segment` with one `unit` in front of every line but its first. A line that is blank
+/// and ends with a line ending is left alone; the last line, which has no line ending, is the
+/// indentation of the next keyword and gets the unit too.
+fn reindent(segment: &str, unit: &str, out: &mut String) {
+    let mut lines = lines_with_endings(segment).into_iter();
+    if let Some(first) = lines.next() {
+        out.push_str(first);
+    }
+    for line in lines {
+        let content = line.trim_end_matches(['\r', '\n']);
+        let terminated = content.len() != line.len();
+        if !(terminated && content.trim().is_empty()) {
+            out.push_str(unit);
+        }
+        out.push_str(line);
+    }
+}
+
+/// The lines of `text`, each with its line ending (`\n`, `\r\n` or `\r`); the last one is the text
+/// after the final line ending, possibly empty.
+fn lines_with_endings(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\n' => index += 1,
+            b'\r' => {
+                index += if bytes.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => {
+                index += 1;
+                continue;
+            }
+        }
+        lines.push(&text[start..index]);
+        start = index;
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+/// Finds a literal part whose source holds a line break.
+struct MultiLineStrings<'s> {
+    source: &'s str,
+    found: bool,
+}
+
+impl MultiLineStrings<'_> {
+    fn check(&mut self, range: TextRange) {
+        self.found |= has_line_break(&self.source[range]);
+    }
+}
+
+impl<'a> SourceOrderVisitor<'a> for MultiLineStrings<'_> {
+    fn enter_node(&mut self, _node: AnyNodeRef<'a>) -> TraversalSignal {
+        if self.found {
+            TraversalSignal::Skip
+        } else {
+            TraversalSignal::Traverse
+        }
+    }
+
+    fn visit_string_literal(&mut self, string_literal: &'a StringLiteral) {
+        self.check(string_literal.range);
+    }
+
+    fn visit_bytes_literal(&mut self, bytes_literal: &'a BytesLiteral) {
+        self.check(bytes_literal.range);
+    }
+
+    fn visit_f_string(&mut self, f_string: &'a FString) {
+        self.check(f_string.range);
+        walk_f_string(self, f_string);
+    }
+
+    fn visit_t_string(&mut self, t_string: &'a TString) {
+        self.check(t_string.range);
+        walk_t_string(self, t_string);
+    }
+}

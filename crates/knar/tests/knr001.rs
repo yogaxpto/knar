@@ -1,5 +1,6 @@
-//! `knar check` and KNR001: the text and json report, the target version flag and the
-//! `requires-python` fallback, and the config errors.
+//! `knar check` and KNR001: the text and json report (the `[*]` marker, the fixable hint
+//! and the `fix` object), the target version flag and the `requires-python` fallback,
+//! and the config errors.
 
 use std::fs;
 use std::path::Path;
@@ -48,6 +49,48 @@ elif status == 1:
     pass
 ";
 
+/// A chain whose `if` header holds a comment before its colon: reported, no fix.
+const COMMENT_IN_HEADER_CHAIN: &str = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 4:
+    pass
+";
+
+/// A fixable chain at line 1 and a duplicate chain (display only) at line 8.
+const FIXABLE_THEN_DUPLICATE: &str = "\
+if status == 200:
+    pass
+elif status == 404:
+    pass
+elif status == 500:
+    pass
+
+if other == 1:
+    pass
+elif other == 2:
+    pass
+elif other == 1:
+    pass
+";
+
+/// The line printed after the count when one finding is fixable.
+const HINT: &str = "[*] 1 fixable with the `--fix` option.\n";
+
+/// The `match` text `CHAIN` is rewritten to (no trailing newline: the edit ends at the
+/// last `pass`).
+const CHAIN_AS_MATCH: &str = "\
+match status:
+    case 200:
+        pass
+    case 404:
+        pass
+    case 500:
+        pass";
+
 /// Runs `knar check <args>` with `dir` as the working directory.
 fn check_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_knar"))
@@ -90,11 +133,12 @@ fn pyproject(requires_python: &str) -> String {
     format!("[project]\nname = \"demo\"\nrequires-python = \"{requires_python}\"\n")
 }
 
-/// Asserts the run reported exactly one KNR001 finding at `location` and exited 1.
+/// Asserts the run reported exactly one fixable KNR001 finding at `location`, with the
+/// `[*]` marker and the hint line, and exited 1.
 fn assert_reported(output: &Output, location: &str) {
     assert_eq!(
         stdout(output),
-        format!("{location}: KNR001 {MESSAGE}\nFound 1 error.\n"),
+        format!("{location}: KNR001 [*] {MESSAGE}\nFound 1 error.\n{HINT}"),
         "stderr: {}",
         stderr(output)
     );
@@ -134,22 +178,121 @@ fn text_reports_an_indented_chain_at_its_if_keyword() {
 }
 
 #[test]
-fn text_has_no_fix_marker_in_phase_1() {
+fn text_marks_the_safe_chain_with_a_star_after_the_code() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "a.py", CHAIN);
 
     let output = check_in(tmp.path(), &["a.py"]);
 
-    assert_reported(&output, "a.py:1:1");
-    assert!(
-        !stdout(&output).contains("[*]"),
-        "stdout: {}",
-        stdout(&output)
+    assert_eq!(
+        stdout(&output),
+        format!("a.py:1:1: KNR001 [*] {MESSAGE}\nFound 1 error.\n{HINT}"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+#[test]
+fn text_prints_the_fixable_hint_after_the_count() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(
+        stdout(&output).lines().last(),
+        Some("[*] 1 fixable with the `--fix` option.")
     );
 }
 
 #[test]
-fn json_reports_the_code_message_range_and_a_null_fix() {
+fn text_hint_counts_the_fixable_findings_of_every_file() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+    write(tmp.path(), "b.py", INDENTED_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "b.py"]);
+
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "a.py:1:1: KNR001 [*] {MESSAGE}\n\
+             b.py:2:5: KNR001 [*] {MESSAGE}\n\
+             Found 2 errors.\n\
+             [*] 2 fixable with the `--fix` option.\n"
+        ),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+#[test]
+fn text_hint_counts_only_the_findings_that_have_a_safe_fix() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", FIXABLE_THEN_DUPLICATE);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+             a.py:8:1: KNR001 Convert `if`/`elif` chain on `other` to `match`; \
+             `1` is compared more than once\n\
+             Found 2 errors.\n{HINT}"
+        ),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+#[test]
+fn text_does_not_mark_a_chain_with_a_comment_in_a_header() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", COMMENT_IN_HEADER_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(
+        stdout(&output),
+        format!("a.py:1:1: KNR001 {MESSAGE}\nFound 1 error.\n"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+#[test]
+fn text_does_not_mark_a_duplicate_chain_and_prints_no_hint() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DUPLICATE_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    let out = stdout(&output);
+    assert!(!out.contains("[*]"), "stdout: {out}");
+    assert!(!out.contains("fixable"), "stdout: {out}");
+}
+
+#[test]
+fn check_without_fix_does_not_write_the_file() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(exit_code(&output), Some(1));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("a.py")).expect("the file is read"),
+        CHAIN
+    );
+}
+
+#[test]
+fn json_reports_the_code_message_range_and_a_safe_fix_over_the_whole_statement() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "a.py", CHAIN);
 
@@ -159,6 +302,7 @@ fn json_reports_the_code_message_range_and_a_null_fix() {
     let items = json_array(&output);
     assert_eq!(items.len(), 1, "{items:?}");
     // The range is `if status == 200:`: 17 characters, the end just after the colon.
+    // The edit spans the whole `if` statement: from 1:1 to the end of the last `pass`.
     assert_eq!(
         items[0],
         json!({
@@ -167,7 +311,15 @@ fn json_reports_the_code_message_range_and_a_null_fix() {
             "filename": "a.py",
             "location": {"row": 1, "column": 1},
             "end_location": {"row": 1, "column": 18},
-            "fix": null,
+            "fix": {
+                "applicability": "safe",
+                "message": "Convert to `match`",
+                "edits": [{
+                    "content": CHAIN_AS_MATCH,
+                    "location": {"row": 1, "column": 1},
+                    "end_location": {"row": 6, "column": 9},
+                }],
+            },
         })
     );
 }
@@ -185,6 +337,76 @@ fn json_range_of_an_indented_chain_ends_after_the_first_colon() {
     assert_eq!(items[0]["code"], "KNR001");
     assert_eq!(items[0]["location"], json!({"row": 2, "column": 5}));
     assert_eq!(items[0]["end_location"], json!({"row": 2, "column": 22}));
+}
+
+#[test]
+fn json_fix_edit_of_an_indented_chain_starts_at_the_if_and_keeps_the_indentation() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", INDENTED_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--output-format", "json"]);
+
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    let content = [
+        "match status:",
+        "        case 200:",
+        "            return 1",
+        "        case 404:",
+        "            return 2",
+        "        case _:",
+        "            return 3",
+    ]
+    .join("\n");
+    assert_eq!(
+        items[0]["fix"],
+        json!({
+            "applicability": "safe",
+            "message": "Convert to `match`",
+            "edits": [{
+                "content": content,
+                "location": {"row": 2, "column": 5},
+                "end_location": {"row": 7, "column": 17},
+            }],
+        })
+    );
+}
+
+#[test]
+fn json_fix_of_a_duplicate_chain_is_display_only_and_carries_the_rewrite() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DUPLICATE_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--output-format", "json"]);
+
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        items[0]["fix"],
+        json!({
+            "applicability": "display-only",
+            "message": "Convert to `match`",
+            "edits": [{
+                "content": "match status:\n    case 1:\n        pass\n    case 2:\n        pass\n    case 1:\n        pass",
+                "location": {"row": 1, "column": 1},
+                "end_location": {"row": 6, "column": 9},
+            }],
+        })
+    );
+}
+
+#[test]
+fn json_fix_is_null_for_a_chain_with_a_comment_in_a_header() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", COMMENT_IN_HEADER_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--output-format", "json"]);
+
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["code"], "KNR001");
     assert_eq!(items[0]["fix"], Value::Null);
 }
 
@@ -438,7 +660,7 @@ fn a_config_error_skips_that_directory_but_lints_a_sibling() {
 
     let out = stdout(&output);
     assert!(
-        out.contains(&format!("good/a.py:1:1: KNR001 {MESSAGE}\n")),
+        out.contains(&format!("good/a.py:1:1: KNR001 [*] {MESSAGE}\n")),
         "stdout: {out}"
     );
     assert!(!out.contains("bad/a.py"), "stdout: {out}");

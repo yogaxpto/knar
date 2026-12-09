@@ -9,38 +9,78 @@ use serde::Serialize;
 use crate::args::OutputFormat;
 use crate::check::{Finding, FindingEdit, FindingFix};
 
+/// What the text report says besides the findings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Summary {
+    /// Fixes applied by `--fix`.
+    pub fixed: usize,
+    /// `--unsafe-fixes` is on: unsafe fixes count as fixable.
+    pub unsafe_fixes: bool,
+    /// A path or file could not be checked: the text report then never claims that
+    /// all checks passed.
+    pub had_errors: bool,
+}
+
 /// Prints the report to stdout. A closed stdout (`knar check | head`) ends
 /// the report quietly.
-///
-/// `had_errors` is true when a path or file could not be checked: the text
-/// report then never claims that all checks passed.
-pub fn print(format: OutputFormat, findings: &[Finding], had_errors: bool) -> Result<()> {
+pub fn print(format: OutputFormat, findings: &[Finding], summary: &Summary) -> Result<()> {
+    write_stdout(|out| match format {
+        OutputFormat::Text => print_text(out, findings, summary),
+        OutputFormat::Json => print_json(out, findings),
+    })
+}
+
+/// Prints each diff of `--diff` to stdout, one empty line after each.
+pub fn print_diffs(diffs: &[String]) -> Result<()> {
+    write_stdout(|out| {
+        for diff in diffs {
+            write!(out, "{diff}")?;
+            writeln!(out)?;
+        }
+        Ok(())
+    })
+}
+
+fn write_stdout(
+    write: impl FnOnce(&mut BufWriter<io::StdoutLock<'static>>) -> io::Result<()>,
+) -> Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
-    let written = match format {
-        OutputFormat::Text => print_text(&mut out, findings, had_errors),
-        OutputFormat::Json => print_json(&mut out, findings),
-    }
-    .and_then(|()| out.flush());
+    let written = write(&mut out).and_then(|()| out.flush());
     match written {
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         other => other.context("Failed to write the report"),
     }
 }
 
-fn print_text(out: &mut impl Write, findings: &[Finding], had_errors: bool) -> io::Result<()> {
-    if findings.is_empty() {
-        if !had_errors {
+/// Whether `--fix` would apply the fix of a finding.
+fn is_fixable(finding: &Finding, unsafe_fixes: bool) -> bool {
+    finding
+        .fix
+        .as_ref()
+        .is_some_and(|fix| match fix.applicability {
+            Applicability::Safe => true,
+            Applicability::Unsafe => unsafe_fixes,
+            Applicability::DisplayOnly => false,
+        })
+}
+
+fn print_text(out: &mut impl Write, findings: &[Finding], summary: &Summary) -> io::Result<()> {
+    if findings.is_empty() && summary.fixed == 0 {
+        if !summary.had_errors {
             writeln!(out, "All checks passed!")?;
         }
         return Ok(());
     }
+    let mut fixable = 0;
     for finding in findings {
         let (row, column) = (finding.start.row, finding.start.column);
         match finding.code {
             Some(code) => {
-                let marker = match &finding.fix {
-                    Some(fix) if fix.applicability == Applicability::Safe => " [*]",
-                    _ => "",
+                let marker = if is_fixable(finding, summary.unsafe_fixes) {
+                    fixable += 1;
+                    " [*]"
+                } else {
+                    ""
                 };
                 writeln!(
                     out,
@@ -55,9 +95,22 @@ fn print_text(out: &mut impl Write, findings: &[Finding], had_errors: bool) -> i
             )?,
         }
     }
-    let count = findings.len();
+    let remaining = findings.len();
+    let count = remaining + summary.fixed;
     let plural = if count == 1 { "" } else { "s" };
-    writeln!(out, "Found {count} error{plural}.")
+    if summary.fixed > 0 {
+        writeln!(
+            out,
+            "Found {count} error{plural} ({} fixed, {remaining} remaining).",
+            summary.fixed
+        )?;
+    } else {
+        writeln!(out, "Found {count} error{plural}.")?;
+    }
+    if fixable > 0 {
+        writeln!(out, "[*] {fixable} fixable with the `--fix` option.")?;
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -144,8 +197,10 @@ mod tests {
     use knar_diagnostics::{Applicability, Location};
     use serde_json::{Value, json};
 
-    use super::{print_json, print_text};
+    use super::{Summary, print_json, print_text};
     use crate::check::{Finding, FindingEdit, FindingFix};
+
+    const HINT: &str = "[*] 1 fixable with the `--fix` option.\n";
 
     fn at(row: usize, column: usize) -> Location {
         Location { row, column }
@@ -193,9 +248,27 @@ mod tests {
     }
 
     fn text(findings: &[Finding]) -> String {
+        text_with(findings, Summary::default())
+    }
+
+    fn text_with(findings: &[Finding], summary: Summary) -> String {
         let mut out = Vec::new();
-        print_text(&mut out, findings, false).expect("writing to a Vec succeeds");
+        print_text(&mut out, findings, &summary).expect("writing to a Vec succeeds");
         String::from_utf8(out).expect("the report is UTF-8")
+    }
+
+    fn fixed(count: usize) -> Summary {
+        Summary {
+            fixed: count,
+            ..Summary::default()
+        }
+    }
+
+    fn unsafe_fixes() -> Summary {
+        Summary {
+            unsafe_fixes: true,
+            ..Summary::default()
+        }
     }
 
     fn json_raw(findings: &[Finding]) -> String {
@@ -218,8 +291,10 @@ mod tests {
         let report = text(&[rule_finding(Some(fix(Applicability::Safe, None)))]);
         assert_eq!(
             report,
-            "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
-             Found 1 error.\n"
+            format!(
+                "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+                 Found 1 error.\n{HINT}"
+            )
         );
     }
 
@@ -267,10 +342,182 @@ mod tests {
         ]);
         assert_eq!(
             report,
-            "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
-             b.py:3:8: SyntaxError: Expected an expression\n\
-             Found 2 errors.\n"
+            format!(
+                "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+                 b.py:3:8: SyntaxError: Expected an expression\n\
+                 Found 2 errors.\n{HINT}"
+            )
         );
+    }
+
+    // The hint line
+
+    #[test]
+    fn text_prints_the_hint_after_the_count_of_the_fixable_findings() {
+        let report = text(&[
+            rule_finding(Some(fix(Applicability::Safe, None))),
+            rule_finding(Some(fix(Applicability::Safe, None))),
+        ]);
+        assert!(
+            report.ends_with("Found 2 errors.\n[*] 2 fixable with the `--fix` option.\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_hint_counts_only_the_fixable_findings() {
+        let report = text(&[
+            rule_finding(Some(fix(Applicability::Safe, None))),
+            rule_finding(Some(fix(Applicability::DisplayOnly, None))),
+            rule_finding(None),
+            syntax_error(),
+        ]);
+        assert!(
+            report.ends_with(&format!("Found 4 errors.\n{HINT}")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_has_no_hint_when_nothing_is_fixable() {
+        let report = text(&[
+            rule_finding(Some(fix(Applicability::Unsafe, None))),
+            rule_finding(Some(fix(Applicability::DisplayOnly, None))),
+            rule_finding(None),
+            syntax_error(),
+        ]);
+        assert!(!report.contains("fixable"), "{report}");
+        assert!(!report.contains("[*]"), "{report}");
+        assert!(report.ends_with("Found 4 errors.\n"), "{report}");
+    }
+
+    #[test]
+    fn text_has_no_hint_for_a_clean_report() {
+        assert_eq!(text(&[]), "All checks passed!\n");
+    }
+
+    // Unsafe fixes
+
+    #[test]
+    fn text_marks_and_counts_an_unsafe_fix_when_unsafe_fixes_are_enabled() {
+        let report = text_with(
+            &[rule_finding(Some(fix(Applicability::Unsafe, None)))],
+            unsafe_fixes(),
+        );
+        assert_eq!(
+            report,
+            format!(
+                "a.py:1:1: KNR001 [*] Convert `if`/`elif` chain on `status` to `match`\n\
+                 Found 1 error.\n{HINT}"
+            )
+        );
+    }
+
+    #[test]
+    fn text_still_does_not_mark_a_display_only_fix_when_unsafe_fixes_are_enabled() {
+        let report = text_with(
+            &[rule_finding(Some(fix(Applicability::DisplayOnly, None)))],
+            unsafe_fixes(),
+        );
+        assert_eq!(
+            report,
+            "a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`\nFound 1 error.\n"
+        );
+    }
+
+    #[test]
+    fn text_counts_safe_and_unsafe_fixes_together_when_unsafe_fixes_are_enabled() {
+        let report = text_with(
+            &[
+                rule_finding(Some(fix(Applicability::Safe, None))),
+                rule_finding(Some(fix(Applicability::Unsafe, None))),
+            ],
+            unsafe_fixes(),
+        );
+        assert!(
+            report.ends_with("Found 2 errors.\n[*] 2 fixable with the `--fix` option.\n"),
+            "{report}"
+        );
+    }
+
+    // The `--fix` summary
+
+    #[test]
+    fn fix_summary_names_the_fixed_and_the_remaining_counts() {
+        let report = text_with(&[rule_finding(None)], fixed(2));
+        assert!(
+            report.ends_with("Found 3 errors (2 fixed, 1 remaining).\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn fix_summary_lists_the_remaining_findings_before_the_summary() {
+        let report = text_with(
+            &[rule_finding(Some(fix(Applicability::DisplayOnly, None)))],
+            fixed(2),
+        );
+        assert_eq!(
+            report,
+            "a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`\n\
+             Found 3 errors (2 fixed, 1 remaining).\n"
+        );
+    }
+
+    #[test]
+    fn fix_summary_with_everything_fixed_says_zero_remaining_in_the_singular() {
+        assert_eq!(
+            text_with(&[], fixed(1)),
+            "Found 1 error (1 fixed, 0 remaining).\n"
+        );
+    }
+
+    #[test]
+    fn fix_summary_with_everything_fixed_is_plural_on_the_total() {
+        assert_eq!(
+            text_with(&[], fixed(2)),
+            "Found 2 errors (2 fixed, 0 remaining).\n"
+        );
+    }
+
+    #[test]
+    fn fix_summary_is_plural_on_the_total_not_on_the_remaining() {
+        let report = text_with(&[syntax_error()], fixed(1));
+        assert!(
+            report.ends_with("Found 2 errors (1 fixed, 1 remaining).\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn nothing_fixed_keeps_the_plain_summary_and_the_clean_message() {
+        assert_eq!(text_with(&[], fixed(0)), "All checks passed!\n");
+        assert_eq!(
+            text_with(&[syntax_error()], fixed(0)),
+            "b.py:3:8: SyntaxError: Expected an expression\nFound 1 error.\n"
+        );
+    }
+
+    #[test]
+    fn fix_summary_is_followed_by_the_hint_when_a_remaining_finding_is_fixable() {
+        // What is left after the loop stopped at its round limit.
+        let report = text_with(
+            &[rule_finding(Some(fix(Applicability::Safe, None)))],
+            fixed(10),
+        );
+        assert!(
+            report.ends_with(&format!("Found 11 errors (10 fixed, 1 remaining).\n{HINT}")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn a_run_with_errors_never_claims_all_checks_passed() {
+        let summary = Summary {
+            had_errors: true,
+            ..Summary::default()
+        };
+        assert_eq!(text_with(&[], summary), "");
     }
 
     // Json

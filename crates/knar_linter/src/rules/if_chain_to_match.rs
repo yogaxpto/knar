@@ -1,9 +1,11 @@
 //! KNR001 `if-chain-to-match`: an `if`/`elif` chain that compares one subject against literals.
 //!
-//! [`analyze`] parses a chain into an [`IfChain`], the shape the fix (a later phase) rewrites into
-//! a `match` statement, and decides whether that rewrite is provably equivalent
-//! ([`Verdict::Fixable`]) or only worth reporting ([`Verdict::NoFix`]). [`check_if`] is the
-//! checker hook that reports it.
+//! [`analyze`] parses a chain into an [`IfChain`], the shape the fix rewrites into a `match`
+//! statement, and decides whether that rewrite is provably equivalent ([`Verdict::Fixable`]) or
+//! only worth reporting ([`Verdict::NoFix`]). [`check_if`] is the checker hook that reports it and
+//! attaches the rewrite: a `Safe` fix for a fixable chain, a `DisplayOnly` one for a chain whose
+//! rewrite is exact but not proven equivalent, and none when the text cannot be rewritten
+//! exactly (see [`fix`]).
 //!
 //! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
 //! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
@@ -12,13 +14,15 @@
 
 use std::collections::HashSet;
 
-use knar_diagnostics::Diagnostic;
+use knar_diagnostics::{Applicability, Diagnostic, Edit, Fix};
 use knar_python::ast::{BoolOp, CmpOp, Expr, Number, StmtIf, UnaryOp};
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
 
 use crate::checker::Checker;
 use crate::registry::Rule;
+
+mod fix;
 
 /// Fewest arms (`if`, `elif`s and `else`) a chain needs to be reported.
 const MIN_ARMS: usize = 3;
@@ -81,6 +85,13 @@ pub(crate) enum NoFixReason {
     SingletonInMembership,
     /// A comment between an if/elif/else keyword and its colon would be lost.
     CommentInHeader,
+    /// A string, bytes, f-string or t-string literal in a body spans lines: indenting the body
+    /// would change its value.
+    MultiLineString,
+    /// A backslash line continuation in a body.
+    LineContinuation,
+    /// An arm's first body statement is on the line of its header colon.
+    BodyOnHeaderLine,
 }
 
 /// What two patterns must share to be the same value. Cross-type equality (`1` / `1.0` / `True`)
@@ -155,6 +166,7 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
     let Some(first_arm) = chain.arms.first() else {
         return;
     };
+    let fix = fix_of(stmt, &chain, checker.source(), checker.comment_ranges());
     let mut message = format!(
         "Convert `if`/`elif` chain on `{}` to `match`",
         chain.subject
@@ -162,11 +174,29 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
     if let Verdict::NoFix(NoFixReason::DuplicatePattern(value)) = &chain.verdict {
         message.push_str(&format!("; `{value}` is compared more than once"));
     }
-    checker.report(Diagnostic::rule(
-        Rule::IfChainToMatch.code(),
-        message,
-        first_arm.header,
-    ));
+    let diagnostic = Diagnostic::rule(Rule::IfChainToMatch.code(), message, first_arm.header);
+    checker.report(match fix {
+        Some(fix) => diagnostic.with_fix(fix),
+        None => diagnostic,
+    });
+}
+
+/// The rewrite of `stmt` into a `match`, when it is exact: `Safe` for a fixable chain,
+/// `DisplayOnly` for one that is reported without a proven equivalence.
+fn fix_of(
+    stmt: &StmtIf,
+    chain: &IfChain,
+    source: &str,
+    comment_ranges: &CommentRanges,
+) -> Option<Fix> {
+    let text = fix::match_text(stmt, chain, source, comment_ranges)?;
+    let applicability = match chain.verdict {
+        Verdict::Fixable => Applicability::Safe,
+        Verdict::NoFix(_) => Applicability::DisplayOnly,
+    };
+    let edit = Edit::replacement(text, stmt.range());
+    let fix = Fix::new(vec![edit], applicability).ok()?;
+    Some(fix.with_message("Convert to `match`"))
 }
 
 /// The `or`-separated comparisons of one condition, each with exactly one operator.
@@ -392,6 +422,9 @@ fn build_chain(
 
     let mut arms = Vec::new();
     let mut comment_in_header = false;
+    let mut multi_line_string = false;
+    let mut line_continuation = false;
+    let mut body_on_header = false;
     for (keyword_start, test, body) in std::iter::once(first_arm).chain(later_arms) {
         let (header, colon_start) = header(keyword_start, test, source)?;
         comment_in_header |= comment_ranges.intersects(TextRange::new(keyword_start, colon_start));
@@ -399,11 +432,15 @@ fn build_chain(
             Some(_) => remaining.by_ref().take(counts.next()?).collect(),
             None => Vec::new(),
         };
-        arms.push(Arm {
+        multi_line_string |= fix::has_multi_line_string(body, source);
+        let arm = Arm {
             header,
             patterns,
             body: TextRange::new(body.first()?.start(), body.last()?.end()),
-        });
+        };
+        line_continuation |= fix::has_line_continuation(arm.body, source, comment_ranges);
+        body_on_header |= fix::body_on_header_line(&arm, source);
+        arms.push(arm);
     }
 
     let mut seen = HashSet::new();
@@ -420,6 +457,12 @@ fn build_chain(
         Verdict::NoFix(NoFixReason::SingletonInMembership)
     } else if comment_in_header {
         Verdict::NoFix(NoFixReason::CommentInHeader)
+    } else if multi_line_string {
+        Verdict::NoFix(NoFixReason::MultiLineString)
+    } else if line_continuation {
+        Verdict::NoFix(NoFixReason::LineContinuation)
+    } else if body_on_header {
+        Verdict::NoFix(NoFixReason::BodyOnHeaderLine)
     } else {
         Verdict::Fixable
     };
@@ -459,7 +502,7 @@ mod tests {
     use std::path::Path;
 
     use insta::assert_snapshot;
-    use knar_diagnostics::{Diagnostic, DiagnosticKind};
+    use knar_diagnostics::{Applicability, Diagnostic, DiagnosticKind, Edit};
     use knar_python::ast::Stmt;
     use knar_python::parser::parse_module;
     use knar_python::trivia::CommentRanges;
@@ -1621,7 +1664,9 @@ elif status == 2:
             DiagnosticKind::Rule(Rule::IfChainToMatch.code())
         );
         assert_eq!(diagnostic.message, BASE_MESSAGE);
-        assert_eq!(diagnostic.fix, None);
+        let fix = diagnostic.fix.as_ref().expect("a fix is expected");
+        assert_eq!(fix.applicability(), Applicability::Safe);
+        assert_parses(&apply_fix(&source, diagnostic));
     }
 
     #[test]
@@ -1644,12 +1689,35 @@ elif status == 2:
             diagnostics[0].message,
             "Convert `if`/`elif` chain on `status` to `match`; `0xC8` is compared more than once"
         );
-        assert_eq!(diagnostics[0].fix, None);
+        let fix = diagnostics[0].fix.as_ref().expect("a fix is expected");
+        assert_eq!(fix.applicability(), Applicability::DisplayOnly);
+        assert_parses(&apply_fix(&source, &diagnostics[0]));
     }
 
     #[test]
-    fn the_other_no_fix_verdicts_use_the_base_message_and_carry_no_fix() {
-        let comment_in_header = "\
+    fn the_other_no_fix_verdicts_use_the_base_message_and_carry_a_display_only_fix() {
+        let sources = [
+            chain(&["status == None", "status == 2", "status == 3"]),
+            chain(&["status == True", "status == 2", "status == 3"]),
+            chain(&["status == False", "status == 2", "status == 3"]),
+            chain(&["status in (1, None)", "status == 2", "status == 3"]),
+        ];
+        for source in sources {
+            let diagnostics = rule_diagnostics(&source);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].message, BASE_MESSAGE, "{source}");
+            let fix = diagnostics[0]
+                .fix
+                .as_ref()
+                .unwrap_or_else(|| panic!("a fix is expected for:\n{source}"));
+            assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{source}");
+            assert_parses(&apply_fix(&source, &diagnostics[0]));
+        }
+    }
+
+    #[test]
+    fn a_comment_in_a_header_is_reported_with_the_base_message_and_no_fix() {
+        let source = "\
 if (status == 1  # one
         or status == 2):
     pass
@@ -1658,17 +1726,8 @@ elif status == 3:
 elif status == 4:
     pass
 ";
-        let sources = [
-            chain(&["status == None", "status == 2", "status == 3"]),
-            chain(&["status in (1, None)", "status == 2", "status == 3"]),
-            comment_in_header.to_string(),
-        ];
-        for source in sources {
-            let diagnostics = rule_diagnostics(&source);
-            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
-            assert_eq!(diagnostics[0].message, BASE_MESSAGE, "{source}");
-            assert_eq!(diagnostics[0].fix, None, "{source}");
-        }
+        assert_reported_without_a_fix(source);
+        assert_eq!(rule_diagnostics(source)[0].message, BASE_MESSAGE);
     }
 
     #[test]
@@ -1811,6 +1870,1085 @@ else:
         assert!(lint(&source).is_empty());
     }
 
+    // The fix
+
+    const FIX_MESSAGE: &str = "Convert to `match`";
+
+    /// A test source written as a raw string that starts on the line after the opening quotes.
+    fn text(raw: &str) -> String {
+        raw.strip_prefix('\n').unwrap_or(raw).to_string()
+    }
+
+    fn offsets(edit: &Edit) -> (usize, usize) {
+        (
+            usize::from(edit.range.start()),
+            usize::from(edit.range.end()),
+        )
+    }
+
+    /// `source` with the single edit of the fix of `diagnostic` applied. Panics when the
+    /// diagnostic has no fix or the fix does not hold exactly one edit.
+    fn apply_fix(source: &str, diagnostic: &Diagnostic) -> String {
+        let fix = diagnostic
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("a fix is expected on {diagnostic:?} in:\n{source}"));
+        assert_eq!(fix.message(), Some(FIX_MESSAGE));
+        let [edit] = fix.edits() else {
+            panic!("the fix holds exactly one edit, got {:?}", fix.edits());
+        };
+        assert_eq!(
+            edit.range.start(),
+            diagnostic.range.start(),
+            "the edit starts at the `if` keyword"
+        );
+        let (start, end) = offsets(edit);
+        format!("{}{}{}", &source[..start], edit.content, &source[end..])
+    }
+
+    fn assert_parses(source: &str) {
+        if let Err(error) = parse_module(source) {
+            panic!("the result does not parse ({error:?}):\n{source}");
+        }
+    }
+
+    /// Checks the fix of the `index`-th diagnostic: its applicability, and the source after
+    /// its edit, which must parse.
+    fn assert_rewrite_at(source: &str, index: usize, applicability: Applicability, expected: &str) {
+        let diagnostics = rule_diagnostics(source);
+        let diagnostic = diagnostics
+            .get(index)
+            .unwrap_or_else(|| panic!("no diagnostic {index} in {diagnostics:?}"));
+        let fix = diagnostic
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("a fix is expected on {diagnostic:?} in:\n{source}"));
+        assert_eq!(fix.applicability(), applicability);
+        let fixed = apply_fix(source, diagnostic);
+        assert_eq!(fixed, expected);
+        assert_parses(&fixed);
+    }
+
+    /// The chain is the only diagnostic of `source`; checks its fix.
+    fn assert_rewrite(source: &str, applicability: Applicability, expected: &str) {
+        assert_eq!(rule_diagnostics(source).len(), 1);
+        assert_rewrite_at(source, 0, applicability, expected);
+    }
+
+    fn assert_safe_rewrite(source: &str, expected: &str) {
+        assert_rewrite(source, Applicability::Safe, expected);
+    }
+
+    fn assert_display_only_rewrite(source: &str, expected: &str) {
+        assert_rewrite(source, Applicability::DisplayOnly, expected);
+    }
+
+    /// The chain is reported and has no fix at all.
+    fn assert_reported_without_a_fix(source: &str) {
+        let diagnostics = rule_diagnostics(source);
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+        assert_eq!(diagnostics[0].fix, None, "no fix for:\n{source}");
+    }
+
+    const GUIDE_BEFORE: &str = "\
+if status == 200:
+    handle_ok()
+elif status == 404 or status == 410:
+    handle_missing()
+elif status in (500, 502, 503):
+    retry()
+else:
+    fail(status)
+";
+
+    const GUIDE_AFTER: &str = "\
+match status:
+    case 200:
+        handle_ok()
+    case 404 | 410:
+        handle_missing()
+    case 500 | 502 | 503:
+        retry()
+    case _:
+        fail(status)
+";
+
+    #[test]
+    fn the_guide_example_at_column_zero_becomes_the_guide_match() {
+        assert_safe_rewrite(GUIDE_BEFORE, GUIDE_AFTER);
+    }
+
+    #[test]
+    fn the_guide_example_fix_is_one_edit_over_the_whole_if_statement() {
+        let diagnostics = rule_diagnostics(GUIDE_BEFORE);
+        let fix = diagnostics[0].fix.as_ref().expect("a fix is expected");
+        assert_eq!(fix.applicability(), Applicability::Safe);
+        assert_eq!(fix.message(), Some("Convert to `match`"));
+        let [edit] = fix.edits() else {
+            panic!("one edit is expected, got {:?}", fix.edits());
+        };
+        let statement_end = GUIDE_BEFORE.trim_end().len();
+        assert_eq!(offsets(edit), (0, statement_end));
+        assert_eq!(edit.content, GUIDE_AFTER.trim_end());
+    }
+
+    #[test]
+    fn an_or_and_an_in_become_alternatives_joined_by_a_bar() {
+        let source = text(
+            r#"
+if x == 1 or x == 2:
+    a()
+elif x in (3, 4):
+    b()
+elif x in [5, 6] or x == 7:
+    c()
+elif x in {8}:
+    d()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1 | 2:
+        a()
+    case 3 | 4:
+        b()
+    case 5 | 6 | 7:
+        c()
+    case 8:
+        d()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_dotted_name_becomes_a_value_pattern() {
+        let source = text(
+            r#"
+if x == Color.RED:
+    a()
+elif x == Color.GREEN:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case Color.RED:
+        a()
+    case Color.GREEN:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn is_none_becomes_case_none() {
+        let source = text(
+            r#"
+if x is None:
+    a()
+elif x == 1:
+    b()
+elif x == 2:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case None:
+        a()
+    case 1:
+        b()
+    case 2:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn is_true_and_is_false_become_case_true_and_case_false() {
+        let source = text(
+            r#"
+if x is True:
+    a()
+elif x is False:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case True:
+        a()
+    case False:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn an_else_becomes_the_wildcard_case() {
+        let source = chain(&["x == 1", "x == 2"]);
+        let source = with_else(source);
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        pass
+    case 2:
+        pass
+    case _:
+        pass
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_without_an_else_has_no_wildcard_case() {
+        let source = chain(&["x == 1", "x == 2", "x == 3"]);
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        pass
+    case 2:
+        pass
+    case 3:
+        pass
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn patterns_are_sliced_verbatim_from_the_source() {
+        let source = text(
+            r#"
+if x == -2.5:
+    a()
+elif x == b"x":
+    b()
+elif x == 'a':
+    c()
+elif 1 == x:
+    d()
+elif x == 0x10 or x == 1_0:
+    e()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case -2.5:
+        a()
+    case b"x":
+        b()
+    case 'a':
+        c()
+    case 1:
+        d()
+    case 0x10 | 1_0:
+        e()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_with_a_subject_attribute_chain_keeps_the_attribute_chain() {
+        let source = text(
+            r#"
+if self.kind == 1:
+    a()
+elif self.kind == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match self.kind:
+    case 1:
+        a()
+    case 2:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_in_a_function_gets_its_match_at_the_if_position_and_cases_one_unit_deeper() {
+        let source = text(
+            r#"
+def f(x):
+    if x == 1:
+        a()
+    elif x == 2:
+        b()
+    else:
+        c()
+"#,
+        );
+        let expected = text(
+            r#"
+def f(x):
+    match x:
+        case 1:
+            a()
+        case 2:
+            b()
+        case _:
+            c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_in_a_for_in_a_function_is_indented_from_its_own_position() {
+        let source = text(
+            r#"
+def f(items):
+    for x in items:
+        if x == 1:
+            a()
+        elif x == 2:
+            b()
+        else:
+            c()
+    return items
+"#,
+        );
+        let expected = text(
+            r#"
+def f(items):
+    for x in items:
+        match x:
+            case 1:
+                a()
+            case 2:
+                b()
+            case _:
+                c()
+    return items
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_two_space_file_gets_two_space_steps() {
+        let source = text(
+            r#"
+def f(x):
+  if x == 1:
+    a()
+  elif x == 2:
+    b()
+  else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+def f(x):
+  match x:
+    case 1:
+      a()
+    case 2:
+      b()
+    case _:
+      c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_tab_indented_chain_gets_tabs() {
+        let source = text(
+            r#"
+def f(x):
+    for y in x:
+        if y == 1:
+            a()
+        elif y == 2:
+            b()
+        else:
+            c()
+"#,
+        )
+        .replace("    ", "\t");
+        let expected = text(
+            r#"
+def f(x):
+    for y in x:
+        match y:
+            case 1:
+                a()
+            case 2:
+                b()
+            case _:
+                c()
+"#,
+        )
+        .replace("    ", "\t");
+        assert!(
+            !expected.contains("    "),
+            "the expected text uses tabs only"
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn an_arm_with_a_different_body_indentation_still_moves_one_unit_deeper() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif x == 2:
+  b()
+else:
+        c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a()
+    case 2:
+      b()
+    case _:
+            c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_crlf_file_gets_crlf_line_endings_only() {
+        let source = GUIDE_BEFORE.replace('\n', "\r\n");
+        let expected = GUIDE_AFTER.replace('\n', "\r\n");
+        let diagnostics = rule_diagnostics(&source);
+        let [diagnostic] = &diagnostics[..] else {
+            panic!("one diagnostic is expected, got {diagnostics:?}");
+        };
+        let fix = diagnostic.fix.as_ref().expect("a fix is expected");
+        let content = &fix.edits()[0].content;
+        assert_eq!(
+            content.matches('\n').count(),
+            content.matches("\r\n").count(),
+            "a bare line feed in {content:?}"
+        );
+        assert!(content.contains("\r\n"));
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_crlf_chain_with_blank_lines_and_comments_keeps_crlf_only() {
+        let source = text(
+            r#"
+def f(x):
+    if x == 1:  # one
+        a()
+
+        # more
+        b()
+    elif x == 2:
+        c()
+    else:
+        d()
+    return x
+"#,
+        )
+        .replace('\n', "\r\n");
+        let diagnostics = rule_diagnostics(&source);
+        let fixed = apply_fix(&source, &diagnostics[0]);
+        assert_eq!(
+            fixed.matches('\n').count(),
+            fixed.matches("\r\n").count(),
+            "a bare line feed in {fixed:?}"
+        );
+        assert_parses(&fixed);
+    }
+
+    #[test]
+    fn a_comment_after_a_header_colon_stays_after_the_case() {
+        let source = text(
+            r#"
+if x == 1:  # one
+    a()
+elif x == 2:  # two
+    b()
+else:  # other
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:  # one
+        a()
+    case 2:  # two
+        b()
+    case _:  # other
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn comments_in_bodies_and_between_arms_are_kept() {
+        let source = text(
+            r#"
+if x == 1:
+    # about a
+    a()  # after a
+    # about b
+    b()
+# between the arms
+elif x == 2:
+    c()
+# before the else
+else:
+    d()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        # about a
+        a()  # after a
+        # about b
+        b()
+    # between the arms
+    case 2:
+        c()
+    # before the else
+    case _:
+        d()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_trailing_comment_after_the_last_statement_is_outside_the_edit() {
+        let source = text(
+            r#"
+def f(x):
+    if x == 1:
+        a()
+    elif x == 2:
+        b()
+    else:
+        c()  # the last statement
+    # after the chain
+    after()
+"#,
+        );
+        let expected = text(
+            r#"
+def f(x):
+    match x:
+        case 1:
+            a()
+        case 2:
+            b()
+        case _:
+            c()  # the last statement
+    # after the chain
+    after()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+        let diagnostics = rule_diagnostics(&source);
+        let edit = &diagnostics[0].fix.as_ref().expect("a fix").edits()[0];
+        let last_statement_end = source.find("c()").expect("the last statement") + "c()".len();
+        assert_eq!(offsets(edit).1, last_statement_end);
+    }
+
+    #[test]
+    fn code_on_the_line_after_the_chain_is_untouched() {
+        let source = text(
+            r#"
+before()
+if x == 1:
+    a()
+elif x == 2:
+    b()
+else:
+    c()
+after()
+"#,
+        );
+        let expected = text(
+            r#"
+before()
+match x:
+    case 1:
+        a()
+    case 2:
+        b()
+    case _:
+        c()
+after()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn blank_lines_in_bodies_get_no_trailing_whitespace() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+
+    b()
+
+elif x == 2:
+    c()
+else:
+    d()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a()
+
+        b()
+
+    case 2:
+        c()
+    case _:
+        d()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_whitespace_only_line_in_a_body_is_kept_as_it_is() {
+        let source = "if x == 1:\n    a()\n  \n    b()\nelif x == 2:\n    c()\nelse:\n    d()\n";
+        let expected = "match x:\n    case 1:\n        a()\n  \n        b()\n    case 2:\n        c()\n    case _:\n        d()\n";
+        assert_safe_rewrite(source, expected);
+    }
+
+    #[test]
+    fn a_multi_line_body_keeps_its_relative_indentation() {
+        let source = text(
+            r#"
+def f(x):
+    if x == 1:
+        total = 0
+        for index in range(3):
+            total += index
+            if index:
+                total -= 1
+        return total
+    elif x == 2:
+        return 2
+    else:
+        return 3
+"#,
+        );
+        let expected = text(
+            r#"
+def f(x):
+    match x:
+        case 1:
+            total = 0
+            for index in range(3):
+                total += index
+                if index:
+                    total -= 1
+            return total
+        case 2:
+            return 2
+        case _:
+            return 3
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_chain_nested_in_an_arm_is_moved_verbatim_by_the_outer_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    if y == "a":
+        a()
+    elif y == "b":
+        b()
+    else:
+        c()
+elif x == 2:
+    d()
+else:
+    e()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        if y == "a":
+            a()
+        elif y == "b":
+            b()
+        else:
+            c()
+    case 2:
+        d()
+    case _:
+        e()
+"#,
+        );
+        assert_eq!(rule_diagnostics(&source).len(), 2);
+        assert_rewrite_at(&source, 0, Applicability::Safe, &expected);
+    }
+
+    #[test]
+    fn a_triple_quoted_string_on_one_line_does_not_block_the_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    a("""one""")
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a("""one""")
+    case 2:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_backslash_at_the_end_of_a_comment_in_a_body_is_not_a_continuation() {
+        let source = text(
+            r#"
+if x == 1:
+    # ends with a backslash \
+    a()
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        # ends with a backslash \
+        a()
+    case 2:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn comparing_with_none_true_and_false_gets_a_display_only_rewrite() {
+        let source = text(
+            r#"
+if x == None:
+    a()
+elif x == True:
+    b()
+elif x == False:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case None:
+        a()
+    case True:
+        b()
+    case False:
+        c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_singleton_inside_an_in_collection_gets_a_display_only_rewrite() {
+        let source = text(
+            r#"
+if x in (1, None):
+    a()
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1 | None:
+        a()
+    case 2:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_duplicate_literal_gets_a_display_only_rewrite() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif x == 2:
+    b()
+elif x == 1:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a()
+    case 2:
+        b()
+    case 1:
+        c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_body_on_its_header_line_gets_a_display_only_rewrite() {
+        let source = text(
+            r#"
+if x == 1: a()
+elif x == 2: b()
+else: c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1: a()
+    case 2: b()
+    case _: c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn one_arm_with_its_body_on_the_header_line_makes_the_rewrite_display_only() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif x == 2: b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a()
+    case 2: b()
+    case _:
+        c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_backslash_line_continuation_in_a_body_gets_a_display_only_rewrite() {
+        let source = text(
+            r#"
+if x == 1:
+    total = 1 + \
+        2
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        total = 1 + \
+            2
+    case 2:
+        b()
+    case _:
+        c()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_comment_between_a_keyword_and_its_colon_gets_no_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif (  # why two
+    x == 2
+):
+    b()
+else:
+    c()
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_comment_in_the_first_header_gets_no_fix() {
+        let source = text(
+            r#"
+if (x == 1  # one
+        or x == 2):
+    a()
+elif x == 3:
+    b()
+elif x == 4:
+    c()
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_multi_line_string_in_a_body_gets_no_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    text = """first
+    second"""
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_multi_line_string_in_the_last_body_gets_no_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif x == 2:
+    b()
+else:
+    text = '''
+    last
+    '''
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_multi_line_bytes_or_f_string_in_a_body_gets_no_fix() {
+        for literal in ["b'''a\nb'''", "f'''a\n{x}'''"] {
+            let source = format!(
+                "if x == 1:\n    value = {literal}\nelif x == 2:\n    b()\nelse:\n    c()\n"
+            );
+            assert_reported_without_a_fix(&source);
+        }
+    }
+
+    #[test]
+    fn a_docstring_of_a_def_in_a_body_gets_no_fix() {
+        let source = text(
+            r#"
+if x == 1:
+    def f():
+        """Docs
+        over two lines."""
+        return 1
+elif x == 2:
+    b()
+else:
+    c()
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
+    #[test]
+    fn a_comment_in_a_header_of_a_display_only_chain_gets_no_fix() {
+        let source = text(
+            r#"
+if x == None:
+    a()
+elif (  # why two
+    x == 2
+):
+    b()
+else:
+    c()
+"#,
+        );
+        assert_reported_without_a_fix(&source);
+    }
+
     // The fixture
 
     fn render(source: &str, diagnostics: &[Diagnostic]) -> String {
@@ -1922,8 +3060,7 @@ else:
     }
 
     #[test]
-    fn the_fixture_has_a_duplicate_case_and_no_diagnostic_carries_a_fix_in_phase_1() {
-        let map = SourceMap::new(FIXTURE);
+    fn the_fixture_holds_safe_display_only_and_no_fix_diagnostics() {
         let diagnostics = lint(FIXTURE);
         let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert!(messages.contains(&BASE_MESSAGE));
@@ -1933,13 +3070,23 @@ else:
                 .any(|message| message.ends_with("is compared more than once")),
             "the fixture holds a duplicate case"
         );
-        for diagnostic in &diagnostics {
-            assert_eq!(
-                diagnostic.fix,
-                None,
-                "row {}",
-                map.location(diagnostic.range.start()).row
+        let applicabilities: Vec<Option<Applicability>> = diagnostics
+            .iter()
+            .map(|d| d.fix.as_ref().map(|fix| fix.applicability()))
+            .collect();
+        for expected in [
+            Some(Applicability::Safe),
+            Some(Applicability::DisplayOnly),
+            None,
+        ] {
+            assert!(
+                applicabilities.contains(&expected),
+                "the fixture holds no diagnostic with the fix {expected:?}"
             );
         }
+        assert!(
+            !applicabilities.contains(&Some(Applicability::Unsafe)),
+            "KNR001 has no unsafe fix"
+        );
     }
 }

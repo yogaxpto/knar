@@ -6,8 +6,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow};
 use knar_diagnostics::{Applicability, Diagnostic, Location};
-use knar_linter::{DEFAULT_TARGET_VERSION, LinterSettings, PythonVersion, SourceMap, lint_source};
+use knar_linter::{
+    DEFAULT_TARGET_VERSION, FixResult, LinterSettings, PythonVersion, SourceMap, fix_source,
+    lint_source,
+};
 use rayon::prelude::*;
+use similar::TextDiff;
 
 use crate::args::CheckArgs;
 use crate::printer;
@@ -103,7 +107,14 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
         });
     }
 
-    let results: Vec<Result<Vec<Finding>>> = files
+    let mode = if args.diff {
+        Mode::Diff
+    } else if args.fix {
+        Mode::Fix
+    } else {
+        Mode::Check
+    };
+    let results: Vec<Result<FileReport>> = files
         .par_iter()
         .map(|path| {
             let version = flag
@@ -112,19 +123,31 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
                     versions.get(dir).copied().flatten()
                 })
                 .unwrap_or(DEFAULT_TARGET_VERSION);
-            lint_file(
+            process_file(
                 path,
                 &LinterSettings {
                     target_version: version,
                 },
+                mode,
+                args.unsafe_fixes,
             )
         })
         .collect();
 
     let mut findings = Vec::new();
+    let mut diffs = Vec::new();
+    let mut fixed = 0;
     for result in results {
         match result {
-            Ok(file_findings) => findings.extend(file_findings),
+            Ok(report) => {
+                findings.extend(report.findings);
+                diffs.extend(report.diff);
+                fixed += report.fixed;
+                for err in report.errors {
+                    eprintln!("error: {err}");
+                    failed = true;
+                }
+            }
             Err(err) => {
                 eprintln!("error: {err:#}");
                 failed = true;
@@ -133,7 +156,29 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
     }
     findings.sort();
 
-    printer::print(args.output_format, &findings, failed)?;
+    if mode == Mode::Diff {
+        diffs.sort();
+        let texts: Vec<String> = diffs.into_iter().map(|(_, text)| text).collect();
+        printer::print_diffs(&texts)?;
+        if fixed > 0 {
+            let plural = if fixed == 1 { "" } else { "s" };
+            eprintln!("Would fix {fixed} error{plural}.");
+        }
+        return Ok(if failed {
+            Status::Error
+        } else if texts.is_empty() {
+            Status::Clean
+        } else {
+            Status::Violations
+        });
+    }
+
+    let summary = printer::Summary {
+        fixed,
+        unsafe_fixes: args.unsafe_fixes,
+        had_errors: failed,
+    };
+    printer::print(args.output_format, &findings, &summary)?;
 
     Ok(if failed {
         Status::Error
@@ -144,15 +189,119 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
     })
 }
 
-fn lint_file(path: &Path, settings: &LinterSettings) -> Result<Vec<Finding>> {
+/// What `knar check` does with each file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Report only.
+    Check,
+    /// Apply the fixes and write the changed files.
+    Fix,
+    /// Print the fixes as a diff and write nothing.
+    Diff,
+}
+
+/// What one file contributes to the run.
+#[derive(Debug, Default)]
+struct FileReport {
+    findings: Vec<Finding>,
+    /// Fixes applied (or, with `--diff`, that would be).
+    fixed: usize,
+    /// With `--diff`: the path and the unified diff of a changed file.
+    diff: Option<(String, String)>,
+    /// Problems of this file other than a failed read, ready to print after `error: `.
+    errors: Vec<String>,
+}
+
+fn process_file(
+    path: &Path,
+    settings: &LinterSettings,
+    mode: Mode,
+    unsafe_fixes: bool,
+) -> Result<FileReport> {
     let display = display_path(path);
     let source =
         fs::read_to_string(path).map_err(|err| anyhow!("Failed to read {display}: {err}"))?;
-    let map = SourceMap::new(&source);
-    Ok(lint_source(path, &source, settings)
-        .into_iter()
-        .map(|diagnostic| to_finding(&display, &map, diagnostic))
-        .collect())
+    if mode == Mode::Check {
+        let map = SourceMap::new(&source);
+        let findings = lint_source(path, &source, settings)
+            .into_iter()
+            .map(|diagnostic| to_finding(&display, &map, diagnostic))
+            .collect();
+        return Ok(FileReport {
+            findings,
+            ..FileReport::default()
+        });
+    }
+
+    let result = fix_source(path, &source, settings, unsafe_fixes);
+    let outcome = fixed_file(&display, &source, result);
+    let mut report = FileReport {
+        findings: outcome.findings,
+        fixed: outcome.fixed,
+        diff: None,
+        errors: outcome.error.into_iter().collect(),
+    };
+    if let Some(new) = outcome.write {
+        match mode {
+            Mode::Diff => {
+                report.diff = Some((display.clone(), unified_diff(&display, &source, &new)))
+            }
+            _ => {
+                if let Err(err) = fs::write(path, &new) {
+                    report
+                        .errors
+                        .push(format!("Failed to write {display}: {err}"));
+                    report.fixed = 0;
+                }
+            }
+        }
+    }
+    if mode == Mode::Diff {
+        // `--diff` prints no findings.
+        report.findings.clear();
+    }
+    Ok(report)
+}
+
+/// The unified diff of one file.
+fn unified_diff(path: &str, old: &str, new: &str) -> String {
+    let diff = TextDiff::from_lines(old, new);
+    format!("{}", diff.unified_diff().header(path, path))
+}
+
+/// The outcome of fixing one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FixedFile {
+    /// The new text of the file; `None` when there is nothing to write.
+    pub write: Option<String>,
+    /// What remains, located in the fixed text.
+    pub findings: Vec<Finding>,
+    /// The fixes applied.
+    pub fixed: usize,
+    /// Set when the fixes were discarded because they broke the syntax.
+    pub error: Option<String>,
+}
+
+/// Turns the result of the fix engine into what the binary acts on.
+pub(crate) fn fixed_file(display: &str, original: &str, result: FixResult) -> FixedFile {
+    let findings = {
+        let map = SourceMap::new(&result.source);
+        result
+            .diagnostics
+            .into_iter()
+            .map(|diagnostic| to_finding(display, &map, diagnostic))
+            .collect()
+    };
+    let error = result.introduced_syntax_error.map(|detail| {
+        format!("Fix introduced a syntax error in {display}, its changes were discarded: {detail}")
+    });
+    let write = (error.is_none() && result.source != original).then_some(result.source);
+    FixedFile {
+        write,
+        findings,
+        fixed: result.fixed,
+        error,
+    }
 }
 
 /// Converts a diagnostic of one file into a printable finding.
@@ -189,9 +338,9 @@ fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use knar_diagnostics::{Applicability, Diagnostic, Edit, Fix, Location, TextRange, TextSize};
-    use knar_linter::{Rule, SourceMap};
+    use knar_linter::{FixResult, Rule, SourceMap};
 
-    use super::{FindingEdit, FindingFix, to_finding};
+    use super::{FindingEdit, FindingFix, fixed_file, to_finding};
 
     /// Multi-byte characters (`é`, `ü`, `€`) come before every range used below.
     const SOURCE: &str = "é = 'ü€'; y = 1\nif y:\n    pass\n";
@@ -306,5 +455,118 @@ mod tests {
                 }],
             })
         );
+    }
+
+    // The result of `--fix` for one file
+
+    /// A syntax error of the file, at `x = = 1`.
+    const BROKEN: &str = "x = = 1\n";
+    const CHAIN: &str = "if s == 1:\n    pass\nelif s == 2:\n    pass\nelif s == 3:\n    pass\n";
+    const FIXED_CHAIN: &str = "match s:\n    case 1:\n        pass\n    case 2:\n        pass\n    case 3:\n        pass\n";
+
+    fn range_in(source: &str, needle: &str) -> TextRange {
+        let start = source.find(needle).expect("the needle is in the source");
+        TextRange::new(
+            TextSize::try_from(start).expect("the offset fits"),
+            TextSize::try_from(start + needle.len()).expect("the offset fits"),
+        )
+    }
+
+    #[test]
+    fn a_fix_that_broke_the_syntax_is_reported_and_nothing_is_written() {
+        let result = FixResult {
+            source: CHAIN.to_string(),
+            diagnostics: Vec::new(),
+            fixed: 0,
+            introduced_syntax_error: Some("Expected an expression at 3:8".to_string()),
+        };
+
+        let outcome = fixed_file("a.py", CHAIN, result);
+
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some(
+                "Fix introduced a syntax error in a.py, its changes were discarded: \
+                 Expected an expression at 3:8"
+            )
+        );
+        assert_eq!(outcome.write, None);
+        assert_eq!(outcome.fixed, 0);
+    }
+
+    #[test]
+    fn a_discarded_fix_reports_the_findings_of_the_original_source() {
+        let diagnostic = Diagnostic::rule(
+            Rule::IfChainToMatch.code(),
+            "Convert `if`/`elif` chain on `s` to `match`",
+            range_in(CHAIN, "if s == 1:"),
+        );
+        let result = FixResult {
+            source: CHAIN.to_string(),
+            diagnostics: vec![diagnostic],
+            fixed: 0,
+            introduced_syntax_error: Some("Expected an expression at 3:8".to_string()),
+        };
+
+        let outcome = fixed_file("sub/a.py", CHAIN, result);
+
+        assert_eq!(outcome.write, None);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].path, "sub/a.py");
+        assert_eq!(outcome.findings[0].start, at(1, 1));
+        assert_eq!(outcome.findings[0].end, at(1, 11));
+    }
+
+    #[test]
+    fn a_changed_source_is_written_and_the_fixes_are_counted() {
+        let result = FixResult {
+            source: FIXED_CHAIN.to_string(),
+            diagnostics: Vec::new(),
+            fixed: 1,
+            introduced_syntax_error: None,
+        };
+
+        let outcome = fixed_file("a.py", CHAIN, result);
+
+        assert_eq!(outcome.write.as_deref(), Some(FIXED_CHAIN));
+        assert_eq!(outcome.fixed, 1);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.findings, Vec::new());
+    }
+
+    #[test]
+    fn the_remaining_findings_are_located_in_the_fixed_source() {
+        // `x` was moved down by the fix: its error is on line 8 of the new text.
+        let fixed_source = format!("{FIXED_CHAIN}{BROKEN}");
+        let diagnostic =
+            Diagnostic::syntax_error("Expected an expression", range_in(&fixed_source, "= 1"));
+        let result = FixResult {
+            source: fixed_source.clone(),
+            diagnostics: vec![diagnostic],
+            fixed: 1,
+            introduced_syntax_error: None,
+        };
+
+        let outcome = fixed_file("a.py", &format!("{CHAIN}{BROKEN}"), result);
+
+        assert_eq!(outcome.write, Some(fixed_source));
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(outcome.findings[0].start, at(8, 5));
+    }
+
+    #[test]
+    fn an_unchanged_source_is_not_written() {
+        let result = FixResult {
+            source: CHAIN.to_string(),
+            diagnostics: Vec::new(),
+            fixed: 0,
+            introduced_syntax_error: None,
+        };
+
+        let outcome = fixed_file("a.py", CHAIN, result);
+
+        assert_eq!(outcome.write, None);
+        assert_eq!(outcome.fixed, 0);
+        assert_eq!(outcome.error, None);
     }
 }

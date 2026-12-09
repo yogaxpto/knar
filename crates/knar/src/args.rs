@@ -32,6 +32,18 @@ pub struct CheckArgs {
     /// nearest `pyproject.toml`'s `requires-python`, else `py310`).
     #[arg(long, value_enum)]
     pub target_version: Option<TargetVersion>,
+
+    /// Apply the safe fixes and write the files.
+    #[arg(long)]
+    pub fix: bool,
+
+    /// Also apply the fixes that may change behaviour (with `--fix` or `--diff`).
+    #[arg(long)]
+    pub unsafe_fixes: bool,
+
+    /// Print the fixes as a unified diff and write nothing (wins over `--fix`).
+    #[arg(long)]
+    pub diff: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

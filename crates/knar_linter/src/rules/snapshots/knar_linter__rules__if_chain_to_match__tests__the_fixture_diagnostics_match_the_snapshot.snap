@@ -46,3 +46,13 @@ expression: "render(FIXTURE, &diagnostics)"
 481:5-481:35 KNR001 Convert `if`/`elif` chain on `status` to `match`; `1` is compared more than once
 491:5-491:25 KNR001 Convert `if`/`elif` chain on `status` to `match`; `2` is compared more than once
 501:5-501:23 KNR001 Convert `if`/`elif` chain on `status` to `match`; `None` is compared more than once
+959:5-959:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+971:5-971:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+983:5-983:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+990:5-990:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1005:5-1005:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1018:5-1018:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1020:9-1020:24 KNR001 Convert `if`/`elif` chain on `kind` to `match`
+1036:9-1036:24 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1048:9-1048:24 KNR001 Convert `if`/`elif` chain on `status` to `match`
+1061:13-1061:28 KNR001 Convert `if`/`elif` chain on `status` to `match`

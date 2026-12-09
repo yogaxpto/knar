@@ -949,3 +949,119 @@ def no_name_in_the_comparison(status):
         return "two"
     elif 3 == 3:
         return "three"
+
+
+# Reported: what the bodies and the layout around a chain do to the fix.
+
+
+def multi_line_string_body(status):
+    # expect: KNR001
+    if status == 1:
+        text = """first
+        second"""
+        return text
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+
+
+def line_continuation_body(status):
+    # expect: KNR001
+    if status == 1:
+        total = 1 + \
+            2
+        return total
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+
+
+def body_on_the_header_line(status):
+    # expect: KNR001
+    if status == 1: return "one"
+    elif status == 2: return "two"
+    else: return "other"
+
+
+def comments_everywhere(status):
+    # expect: KNR001
+    if status == 1:  # one
+        # inside the first body
+        return "one"  # after the last statement of the first body
+    # between the arms
+    elif status == 2:  # two
+        value = "two"
+
+        return value
+    # before the else
+    else:  # anything else
+        return "other"  # after the last statement of the chain
+
+
+def body_with_a_nested_loop(status):
+    # expect: KNR001
+    if status == 1:
+        total = 0
+        for index in range(3):
+            total += index
+        return total
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+
+
+def chain_that_is_the_whole_body_of_an_arm(status, kind):
+    # expect: KNR001
+    if status == 1:
+        # expect: KNR001
+        if kind == "a":
+            return "one a"
+        elif kind == "b":
+            return "one b"
+        else:
+            return "one other"
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+
+
+def chain_inside_a_for(items):
+    results = []
+    for status in items:
+        # expect: KNR001
+        if status == 1:
+            results.append("one")
+        elif status == 2:
+            results.append("two")
+        else:
+            results.append("other")
+    return results
+
+
+def chain_inside_a_with(status):
+    with open(__file__):
+        # expect: KNR001
+        if status == 1:
+            return "one"
+        elif status == 2:
+            return "two"
+        else:
+            return "other"
+
+
+def chain_inside_a_for_inside_a_with(items):
+    results = []
+    with open(__file__):
+        for status in items:
+            # expect: KNR001
+            if status == 1:
+                results.append("one")
+            elif status == 2:
+                results.append("two")
+            else:
+                results.append("other")
+    return results
