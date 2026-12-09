@@ -8,7 +8,6 @@ edition = "2024"
 license = "MIT"
 authors = ["Diogo Santos Martins"]
 repository = "https://github.com/yogaxpto/knar"
-homepage = "https://github.com/yogaxpto/knar"
 
 [workspace.dependencies]
 # A dependency (internal crates included) is added by the change that first uses it:

@@ -12,6 +12,7 @@ classifiers = [
   "Programming Language :: Rust",
   "Topic :: Software Development :: Quality Assurance",
 ]
+readme = "README.md"
 dynamic = ["version"]
 
 [project.urls]

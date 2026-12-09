@@ -13,7 +13,7 @@
 - Every rule reports a diagnostic; rules that can be fixed **safely** also offer an auto-fix.
 
 **What knar is not**
-- Not a Ruff replacement. It runs *alongside* Ruff. If Ruff already has a rule (e.g. `RET505` superfluous `else` after `return`, `SIM116` dict lookup), knar does not duplicate it.
+- Not a Ruff replacement or add-on. It shares Ruff's idea (a tool built in Rust so that Python projects work better) and borrows its parser crates, but it is a separate tool with its own rules. If Ruff already has a rule (e.g. `RET505` superfluous `else` after `return`, `SIM116` dict lookup), knar does not duplicate it.
 - Not a formatter. Fixes produce valid code; users run `ruff format` afterwards if they want.
 - No type inference in v1. Rules must be decidable from syntax alone.
 
