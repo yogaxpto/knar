@@ -210,13 +210,15 @@ This is the heart of the project. Get it right and document it on the rule page.
 **Bail out (no fix, or don't report) when:**
 1. **Target version < 3.10.** Read `target-version` from config, falling back to `requires-python`.
 2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ.
-3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip; anything else, bail).
+3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip, but only for int, str and bytes literals; a float, complex or dotted name on the left gets no safe fix. Anything else, bail).
 4. **The compared value is a bare name** (`x == LIMIT`). `case LIMIT:` is a *capture pattern* and would always match. This is the most dangerous trap. Only literals and dotted names are allowed.
 5. **`x == True` / `x == False` / `x == None`.** Converting to `case True:` changes `==` to `is` (`1 == True`, but `1` does not match `case True:`). Report without a fix.
 6. **Walrus or other side effects** in any condition.
 7. **Comments** sit between the `if`/`elif` keywords and their colons (they would be lost). Comments *inside* bodies are fine, because bodies are sliced verbatim.
 8. **The chain mixes supported and unsupported conditions.** v1 is all or nothing. Later you can convert the supported prefix and nest the rest under `case _:`.
 9. **Duplicate literals** across branches: the chain silently picks the first, and `match` does too, but flag it because it's almost certainly a bug.
+10. **`x in {set}`.** A set hashes the subject, so an unhashable or oddly hashed subject behaves differently from `case 1 | 2:`. Report with a display-only fix.
+11. **Float or complex items in an `in` collection.** Python compares `item == x`, and the `__eq__` of float and complex answers int subclasses itself, while `case` runs `x == item`. Report with a display-only fix.
 
 **Example**
 
@@ -289,6 +291,7 @@ Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept 
 4. **Differential (behaviour) tests**: the most important layer.
    - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
+   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
 
 ---
@@ -349,9 +352,9 @@ manifest-path = "crates/knar/Cargo.toml"
 - [x] `Checker` + visitor + an empty rule registry; `--output-format text|json`.
 
 **M2: First rule (v0.1.0)**
-- [ ] KNR001 diagnostics only, all bail-out conditions from §6.
-- [ ] KNR001 fix with text edits, re-parse guard, `--fix` / `--diff`.
-- [ ] Differential test harness.
+- [x] KNR001 diagnostics only, all bail-out conditions from §6.
+- [x] KNR001 fix with text edits, re-parse guard, `--fix` / `--diff`.
+- [x] Differential test harness.
 - [ ] KNR002 (isinstance chains).
 - [ ] Release via maturin and add the pre-commit hook.
 

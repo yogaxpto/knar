@@ -11,6 +11,15 @@
 //! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
 //! plain name or attribute chain (so evaluating it once or once per branch is the same), and
 //! `== None/True/False` is reported without a fix (`match` compares those with `is`).
+//!
+//! Two more shapes are reported with a `DisplayOnly` rewrite because `case` does not evaluate
+//! them the way the chain does. `x in {...}` hashes the subject, so an unhashable subject (or one
+//! whose hash disagrees with its `==`) behaves differently from `case 1 | 2:`, which compares
+//! with `==`. A comparison Python evaluates as `value == subject` (a flipped `==`, or an item of
+//! an `in` tuple or list) runs the left operand's `__eq__` first, and `float` and `complex`
+//! answer an `int` subclass themselves, while `case` runs `subject == value` and so reaches the
+//! subclass's `__eq__`. A flipped `int`, `str` or `bytes` literal is safe: their `__eq__` returns
+//! `NotImplemented` for another type, and a subclass's reflected `__eq__` runs first either way.
 
 use std::collections::HashSet;
 
@@ -92,6 +101,14 @@ pub(crate) enum NoFixReason {
     LineContinuation,
     /// An arm's first body statement is on the line of its header colon.
     BodyOnHeaderLine,
+    /// `x in {...}`: a set hashes the subject, `case` compares it with `==`, so an unhashable
+    /// subject, or one whose hash disagrees with its `==`, behaves differently.
+    SetMembership,
+    /// Python evaluates the comparison as `value == subject` and the value's `__eq__` may answer
+    /// for a subclass subject itself: a flipped `==` whose value is not an int, str or bytes
+    /// literal (a float, a complex, a dotted name), or a float or complex item of an `in` tuple
+    /// or list. `case` runs `subject == value`, which reaches the subclass's `__eq__` instead.
+    LiteralComparedFirst,
 }
 
 /// What two patterns must share to be the same value. Cross-type equality (`1` / `1.0` / `True`)
@@ -120,6 +137,8 @@ struct Findings {
     patterns: Vec<(CasePattern, ValueKey)>,
     equals_singleton: bool,
     singleton_in_membership: bool,
+    set_membership: bool,
+    literal_compared_first: bool,
 }
 
 /// Parses the chain headed by `stmt`. `None` means the chain is not reported.
@@ -271,6 +290,8 @@ fn parse_comparison(
             };
             let (pattern, key) = value_pattern(value, source)?;
             findings.equals_singleton |= pattern.kind == PatternKind::Singleton;
+            findings.literal_compared_first |=
+                !is_subject(left, subject) && answers_for_a_subclass(&key);
             findings.patterns.push((pattern, key));
         }
         CmpOp::Is => {
@@ -290,7 +311,10 @@ fn parse_comparison(
             let elts = match right {
                 Expr::Tuple(tuple) => &tuple.elts,
                 Expr::List(list) => &list.elts,
-                Expr::Set(set) => &set.elts,
+                Expr::Set(set) => {
+                    findings.set_membership = true;
+                    &set.elts
+                }
                 _ => return None,
             };
             if elts.is_empty() {
@@ -302,12 +326,22 @@ fn parse_comparison(
                     findings.singleton_in_membership = true;
                     Some(singleton)
                 })?;
+                findings.literal_compared_first |= answers_for_a_subclass(&found.1);
                 findings.patterns.push(found);
             }
         }
         _ => return None,
     }
     Some(())
+}
+
+/// Whether a value compared first (`value == subject`) may answer for a subclass subject itself:
+/// float and complex literals and dotted names do, int, str and bytes literals do not.
+fn answers_for_a_subclass(key: &ValueKey) -> bool {
+    matches!(
+        key,
+        ValueKey::Float(_) | ValueKey::Complex(_) | ValueKey::Dotted(_)
+    )
 }
 
 /// The pattern of a value compared with `==`: a literal, a dotted name or a singleton.
@@ -463,6 +497,10 @@ fn build_chain(
         Verdict::NoFix(NoFixReason::LineContinuation)
     } else if body_on_header {
         Verdict::NoFix(NoFixReason::BodyOnHeaderLine)
+    } else if findings.set_membership {
+        Verdict::NoFix(NoFixReason::SetMembership)
+    } else if findings.literal_compared_first {
+        Verdict::NoFix(NoFixReason::LiteralComparedFirst)
     } else {
         Verdict::Fixable
     };
@@ -689,7 +727,7 @@ mod tests {
         let source = chain(&["status in (1, 2)", "status in [3, 4]", "status in {5, 6}"]);
         let found = expect_chain(&source);
         assert_eq!(found.subject, "status");
-        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(found.verdict, Verdict::NoFix(NoFixReason::SetMembership));
         assert_eq!(
             arm_patterns(&source, &found),
             vec![
@@ -704,7 +742,7 @@ mod tests {
     fn membership_in_a_one_item_collection_gives_one_pattern() {
         let source = chain(&["status in (1,)", "status in [2]", "status in {3}"]);
         let found = expect_chain(&source);
-        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(found.verdict, Verdict::NoFix(NoFixReason::SetMembership));
         assert_eq!(
             arm_patterns(&source, &found),
             vec![
@@ -719,7 +757,10 @@ mod tests {
     fn membership_items_can_be_any_literal_kind() {
         let source = with_filler("status in (-1, 2.5, 1j, \"a\", b\"b\", \"c\" \"d\")");
         let found = expect_chain(&source);
-        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            found.verdict,
+            Verdict::NoFix(NoFixReason::LiteralComparedFirst)
+        );
         assert_eq!(
             arm_patterns(&source, &found)[0],
             vec![
@@ -785,7 +826,10 @@ mod tests {
         let source = chain(&["1 == status", "Color.RED == status", "-2.5 == status"]);
         let found = expect_chain(&source);
         assert_eq!(found.subject, "status");
-        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            found.verdict,
+            Verdict::NoFix(NoFixReason::LiteralComparedFirst)
+        );
         assert_eq!(
             arm_patterns(&source, &found),
             vec![
@@ -853,12 +897,31 @@ mod tests {
         let source = chain(&["a.b == c.d", "c.e == a.b", "a.b == c.f"]);
         let found = expect_chain(&source);
         assert_eq!(found.subject, "a.b");
-        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            found.verdict,
+            Verdict::NoFix(NoFixReason::LiteralComparedFirst)
+        );
         assert_eq!(
             arm_patterns(&source, &found),
             vec![
                 vec![("c.d", Value)],
                 vec![("c.e", Value)],
+                vec![("c.f", Value)]
+            ]
+        );
+    }
+
+    #[test]
+    fn the_subject_is_the_operand_present_in_every_comparison_with_a_flipped_literal() {
+        let source = chain(&["a.b == c.d", "1 == a.b", "a.b == c.f"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "a.b");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("c.d", Value)],
+                vec![("1", Literal)],
                 vec![("c.f", Value)]
             ]
         );
@@ -1557,6 +1620,159 @@ elif status == 3:
         assert_eq!(expect_chain(&source).verdict, Verdict::Fixable);
     }
 
+    // Verdicts that depend on which type the compared value may be
+
+    /// Chains of three arms where `condition` is the arm at each position in turn.
+    fn with_condition_at_every_position(condition: &str) -> Vec<String> {
+        let others = ["status == 7001", "status == 7002"];
+        (0..3)
+            .map(|position| {
+                let mut conditions = others.to_vec();
+                conditions.insert(position, condition);
+                chain(&conditions)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_set_membership_in_any_arm_has_no_fix() {
+        for condition in [
+            "status in {1, 2}",
+            "status in {1}",
+            "status in {\"a\", b\"b\"}",
+        ] {
+            for source in with_condition_at_every_position(condition) {
+                assert_eq!(
+                    expect_chain(&source).verdict,
+                    Verdict::NoFix(NoFixReason::SetMembership),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_set_membership_inside_an_or_has_no_fix() {
+        let source = chain(&[
+            "status == 1",
+            "status == 2 or status in {3, 4}",
+            "status == 5",
+        ]);
+        assert_eq!(
+            expect_chain(&source).verdict,
+            Verdict::NoFix(NoFixReason::SetMembership)
+        );
+    }
+
+    #[test]
+    fn a_flipped_float_complex_or_dotted_name_has_no_fix() {
+        let values = [
+            "1.5",
+            "-2.5",
+            "1e3",
+            "1j",
+            "-2j",
+            "2.5j",
+            "Color.RED",
+            "mod.Color.RED",
+        ];
+        for value in values {
+            for source in with_condition_at_every_position(&format!("{value} == status")) {
+                assert_eq!(
+                    expect_chain(&source).verdict,
+                    Verdict::NoFix(NoFixReason::LiteralComparedFirst),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_flipped_float_inside_an_or_has_no_fix() {
+        let source = chain(&["status == 1", "status == 2 or 1.5 == status", "status == 5"]);
+        assert_eq!(
+            expect_chain(&source).verdict,
+            Verdict::NoFix(NoFixReason::LiteralComparedFirst)
+        );
+    }
+
+    #[test]
+    fn a_float_or_complex_item_in_a_tuple_or_list_membership_has_no_fix() {
+        let conditions = [
+            "status in (1.5, 2)",
+            "status in (1, 2.5)",
+            "status in (1.5,)",
+            "status in [-2.5, 3]",
+            "status in [-1j]",
+            "status in [1, 2, 3j]",
+            "status in (\"a\", 1e3)",
+        ];
+        for condition in conditions {
+            for source in with_condition_at_every_position(condition) {
+                assert_eq!(
+                    expect_chain(&source).verdict,
+                    Verdict::NoFix(NoFixReason::LiteralComparedFirst),
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_flipped_int_str_or_bytes_literal_is_fixable() {
+        let values = [
+            "1",
+            "-1",
+            "0x10",
+            "1_000",
+            "\"a\"",
+            "'a'",
+            "\"a\" \"b\"",
+            "b\"a\"",
+            "b\"a\" b\"b\"",
+        ];
+        for value in values {
+            for source in with_condition_at_every_position(&format!("{value} == status")) {
+                assert_eq!(expect_chain(&source).verdict, Verdict::Fixable, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_float_complex_or_dotted_name_compared_after_the_subject_is_fixable() {
+        let values = [
+            "1.5",
+            "-2.5",
+            "1e3",
+            "1j",
+            "-2j",
+            "Color.RED",
+            "mod.Color.RED",
+        ];
+        for value in values {
+            for source in with_condition_at_every_position(&format!("status == {value}")) {
+                assert_eq!(expect_chain(&source).verdict, Verdict::Fixable, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn int_str_and_bytes_items_in_a_tuple_or_list_membership_are_fixable() {
+        let conditions = [
+            "status in (1, 2)",
+            "status in [-1, 2]",
+            "status in (\"a\", \"b\" \"c\")",
+            "status in [b\"a\", b\"b\"]",
+            "status in (1, \"a\", b\"a\")",
+            "status in (1,)",
+        ];
+        for condition in conditions {
+            for source in with_condition_at_every_position(condition) {
+                assert_eq!(expect_chain(&source).verdict, Verdict::Fixable, "{source}");
+            }
+        }
+    }
+
     // Verdict precedence: the first reason in the enum order wins
 
     #[test]
@@ -1711,6 +1927,64 @@ elif status == 2:
                 .as_ref()
                 .unwrap_or_else(|| panic!("a fix is expected for:\n{source}"));
             assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{source}");
+            assert_parses(&apply_fix(&source, &diagnostics[0]));
+        }
+    }
+
+    #[test]
+    fn a_set_or_a_value_that_may_answer_for_a_subclass_is_reported_with_a_display_only_fix() {
+        let sources = [
+            chain(&["status in {1, 2}", "status == 3", "status == 4"]),
+            chain(&["status == 1", "status in {2, 3}", "status == 4"]),
+            chain(&["status == 1", "status == 2", "status in {3}"]),
+            chain(&["1.5 == status", "status == 2", "status == 3"]),
+            chain(&["status == 1", "-2.5 == status", "status == 3"]),
+            chain(&["status == 1", "status == 2", "1j == status"]),
+            chain(&["Color.RED == status", "status == 2", "status == 3"]),
+            chain(&["status == 1", "mod.Color.RED == status", "status == 3"]),
+            chain(&["status in (1.5, 2)", "status == 3", "status == 4"]),
+            chain(&["status == 1", "status in [-1j]", "status == 4"]),
+        ];
+        for source in sources {
+            let diagnostics = rule_diagnostics(&source);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].message, BASE_MESSAGE, "{source}");
+            let fix = diagnostics[0]
+                .fix
+                .as_ref()
+                .unwrap_or_else(|| panic!("a fix is expected for:\n{source}"));
+            assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{source}");
+            assert!(!fix.edits().is_empty(), "the rewrite is attached: {source}");
+            let fixed = apply_fix(&source, &diagnostics[0]);
+            assert!(fixed.contains("match status:\n"), "{fixed}");
+            assert_parses(&fixed);
+        }
+    }
+
+    #[test]
+    fn a_flipped_literal_that_cannot_answer_for_a_subclass_keeps_its_safe_fix() {
+        let sources = [
+            chain(&["1 == status", "status == 2", "status == 3"]),
+            chain(&["status == 1", "-3 == status", "status == 3"]),
+            chain(&["status == 1", "status == 2", "\"a\" == status"]),
+            chain(&["\"a\" \"b\" == status", "status == 2", "status == 3"]),
+            chain(&["b\"a\" == status", "status == 2", "status == 3"]),
+            chain(&["status == 1.5", "status == 2", "status == Color.RED"]),
+            chain(&["status == 1j", "status == mod.Color.RED", "status == 3"]),
+            chain(&[
+                "status in (1, 2)",
+                "status in [\"a\", b\"b\"]",
+                "status == 3",
+            ]),
+        ];
+        for source in sources {
+            let diagnostics = rule_diagnostics(&source);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            let fix = diagnostics[0]
+                .fix
+                .as_ref()
+                .unwrap_or_else(|| panic!("a fix is expected for:\n{source}"));
+            assert_eq!(fix.applicability(), Applicability::Safe, "{source}");
             assert_parses(&apply_fix(&source, &diagnostics[0]));
         }
     }
@@ -2002,7 +2276,7 @@ elif x in (3, 4):
     b()
 elif x in [5, 6] or x == 7:
     c()
-elif x in {8}:
+elif x in (8,):
     d()
 "#,
         );
@@ -2020,6 +2294,66 @@ match x:
 "#,
         );
         assert_safe_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_set_membership_is_rewritten_with_one_alternative_per_item_but_only_displayed() {
+        let source = text(
+            r#"
+if x == 1 or x == 2:
+    a()
+elif x in {3, 4}:
+    b()
+elif x in [5, 6] or x == 7:
+    c()
+elif x in {8}:
+    d()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1 | 2:
+        a()
+    case 3 | 4:
+        b()
+    case 5 | 6 | 7:
+        c()
+    case 8:
+        d()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
+    }
+
+    #[test]
+    fn a_flipped_float_is_rewritten_to_the_same_case_but_only_displayed() {
+        let source = text(
+            r#"
+if x == 1:
+    a()
+elif Color.RED == x:
+    b()
+elif -2.5 == x:
+    c()
+elif 1j == x:
+    d()
+"#,
+        );
+        let expected = text(
+            r#"
+match x:
+    case 1:
+        a()
+    case Color.RED:
+        b()
+    case -2.5:
+        c()
+    case 1j:
+        d()
+"#,
+        );
+        assert_display_only_rewrite(&source, &expected);
     }
 
     #[test]

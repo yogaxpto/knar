@@ -1065,3 +1065,72 @@ def chain_inside_a_for_inside_a_with(items):
             else:
                 results.append("other")
     return results
+
+
+# Reported, safe fix: literals compared first whose type cannot answer for a subclass of the subject.
+
+
+def flipped_literal_comparisons(status):
+    # expect: KNR001
+    if 1 == status:
+        return "one"
+    elif "a" == status:
+        return "letter a"
+    elif b"a" == status:
+        return "byte a"
+    elif -3 == status:
+        return "minus three"
+
+
+# Reported, display-only fix: a value compared first (or in a collection) may answer for a subclass of
+# the subject, which `case` would not do.
+
+
+def flipped_float_comparison(status):
+    # expect: KNR001
+    if 1.5 == status:
+        return "one and a half"
+    elif -2.5 == status:
+        return "minus two and a half"
+    elif 3 == status:
+        return "three"
+
+
+def flipped_complex_comparison(status):
+    # expect: KNR001
+    if 1j == status:
+        return "i"
+    elif -2j == status:
+        return "minus two i"
+    elif 3 == status:
+        return "three"
+
+
+def flipped_dotted_name(status):
+    # expect: KNR001
+    if Color.RED == status:
+        return "red"
+    elif mod.Color.GREEN == status:
+        return "green"
+    elif 3 == status:
+        return "three"
+
+
+def membership_with_a_float(status):
+    # expect: KNR001
+    if status in (1.5, 2):
+        return "low"
+    elif status in [3, -4.5]:
+        return "middle"
+    elif status in (5, 6):
+        return "high"
+
+
+def membership_with_a_complex(status):
+    # expect: KNR001
+    if status in (1j, 2):
+        return "low"
+    elif status in [3, -4j]:
+        return "middle"
+    elif status in (5, 6):
+        return "high"
