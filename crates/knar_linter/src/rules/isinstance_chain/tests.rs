@@ -1280,6 +1280,101 @@ const BINDING_FORMS: &[(&str, &str)] = &[
     ("builtins attribute store", "builtins.{n} = 1\n"),
     ("builtins attribute del", "del builtins.{n}\n"),
     ("__builtins__ attribute store", "__builtins__.{n} = 1\n"),
+    (
+        "__builtins__ subscript store",
+        "__builtins__[\"{n}\"] = 1\n",
+    ),
+    ("__builtins__ subscript del", "del __builtins__[\"{n}\"]\n"),
+    (
+        "__builtins__ subscript augmented store",
+        "__builtins__[\"{n}\"] += 1\n",
+    ),
+    (
+        "__builtins__ subscript tuple target",
+        "__builtins__[\"{n}\"], y = 1, 2\n",
+    ),
+    (
+        "__builtins__ subscript for target",
+        "for __builtins__[\"{n}\"] in range(3):\n    pass\n",
+    ),
+    (
+        "__builtins__ subscript with an implicitly concatenated key",
+        "__builtins__[\"{n}\" \"\"] = 1\n",
+    ),
+    (
+        "builtins dict subscript store",
+        "builtins.__dict__[\"{n}\"] = 1\n",
+    ),
+    (
+        "builtins dict subscript del",
+        "del builtins.__dict__[\"{n}\"]\n",
+    ),
+    (
+        "__builtins__ dict subscript store",
+        "__builtins__.__dict__[\"{n}\"] = 1\n",
+    ),
+    ("vars subscript store", "vars(builtins)[\"{n}\"] = 1\n"),
+    ("vars subscript del", "del vars(builtins)[\"{n}\"]\n"),
+    (
+        "imported alias attribute store",
+        "import builtins as b\nb.{n} = 1\n",
+    ),
+    (
+        "imported alias attribute del",
+        "import builtins as b\ndel b.{n}\n",
+    ),
+    (
+        "assigned alias attribute store",
+        "b = builtins\nb.{n} = 1\n",
+    ),
+    (
+        "assigned alias attribute augmented store",
+        "b = builtins\nb.{n} += 1\n",
+    ),
+    (
+        "alias of __builtins__",
+        "b = __builtins__\nb[\"{n}\"] = 1\n",
+    ),
+    ("alias of an alias", "b = builtins\nc = b\nc.{n} = 1\n"),
+    (
+        "alias defined after the alias that copies it",
+        "c = b\nb = builtins\nc.{n} = 1\n",
+    ),
+    ("walrus alias", "(b := builtins)\nb.{n} = 1\n"),
+    ("annotated alias", "b: object = builtins\nb.{n} = 1\n"),
+    (
+        "alias defined after the store, in a later function",
+        "def f():\n    b.{n} = 1\n\n\ndef g():\n    b = builtins\n",
+    ),
+    (
+        "alias statement inside a function",
+        "def f():\n    b = builtins\n    b.{n} = 1\n",
+    ),
+    (
+        "vars alias subscript store",
+        "d = vars(builtins)\nd[\"{n}\"] = 1\n",
+    ),
+    (
+        "module dict alias subscript store",
+        "d = builtins.__dict__\nd[\"{n}\"] = 1\n",
+    ),
+    (
+        "walrus namespace alias subscript store",
+        "(d := vars(builtins))\nd[\"{n}\"] = 1\n",
+    ),
+    ("setattr on builtins", "setattr(builtins, \"{n}\", 1)\n"),
+    (
+        "setattr on an alias",
+        "import builtins as b\nsetattr(b, \"{n}\", 1)\n",
+    ),
+    (
+        "setattr with an implicitly concatenated name",
+        "setattr(builtins, \"{n}\" \"\", 1)\n",
+    ),
+    (
+        "delattr on __builtins__",
+        "delattr(__builtins__, \"{n}\")\n",
+    ),
 ];
 
 fn binding(form: &str, name: &str) -> String {
@@ -1464,6 +1559,356 @@ fn a_star_import_inside_a_block_makes_the_fix_unsafe() {
 fn a_star_import_and_a_bound_isinstance_give_a_display_only_fix() {
     let source = format!("from m import *\nisinstance = print\n{CHAIN}");
     assert_applicability(&source, Applicability::DisplayOnly);
+}
+
+// Applicability: builtins patched in a way that names no single builtin
+
+/// Statements that may rebind any builtin, so no builtin of any chain is proven: one form each.
+const EVERY_BUILTIN_REBOUND_FORMS: &[(&str, &str)] = &[
+    ("non-constant subscript key", "__builtins__[name] = 1\n"),
+    ("non-constant vars subscript key", "vars(builtins)[k] = 1\n"),
+    (
+        "non-constant module dict subscript key",
+        "builtins.__dict__[k] = 1\n",
+    ),
+    ("f-string subscript key", "__builtins__[f\"in{t}\"] = 1\n"),
+    ("numeric subscript key", "__builtins__[0] = 1\n"),
+    ("non-constant subscript del", "del __builtins__[k]\n"),
+    (
+        "non-constant subscript augmented store",
+        "__builtins__[k] += 1\n",
+    ),
+    (
+        "non-constant subscript in a tuple target",
+        "__builtins__[k], y = 1, 2\n",
+    ),
+    (
+        "non-constant key on an alias namespace",
+        "d = vars(builtins)\nd[k] = 1\n",
+    ),
+    (
+        "setattr with a variable name",
+        "setattr(builtins, name, 1)\n",
+    ),
+    (
+        "setattr with an f-string name",
+        "setattr(builtins, f\"in{t}\", 1)\n",
+    ),
+    (
+        "setattr on an alias with a variable name",
+        "import builtins as b\nsetattr(b, name, 1)\n",
+    ),
+    ("delattr with a variable name", "delattr(builtins, name)\n"),
+    (
+        "setattr with a starred argument",
+        "setattr(builtins, *rest)\n",
+    ),
+    (
+        "update on __builtins__",
+        "__builtins__.update({\"x\": 1})\n",
+    ),
+    (
+        "update on the module dict",
+        "builtins.__dict__.update(other)\n",
+    ),
+    (
+        "setdefault on vars",
+        "vars(builtins).setdefault(\"x\", 1)\n",
+    ),
+    ("pop on vars", "vars(builtins).pop(\"x\")\n"),
+    ("popitem on __builtins__", "__builtins__.popitem()\n"),
+    ("clear on the module dict", "builtins.__dict__.clear()\n"),
+    (
+        "__setitem__ on __builtins__",
+        "__builtins__.__setitem__(\"x\", 1)\n",
+    ),
+    ("__delitem__ on vars", "vars(builtins).__delitem__(\"x\")\n"),
+    (
+        "update on an alias namespace",
+        "d = vars(builtins)\nd.update(other)\n",
+    ),
+    (
+        "update on the dict of an alias",
+        "import builtins as b\nb.__dict__.update(other)\n",
+    ),
+    (
+        "__setattr__ on builtins",
+        "builtins.__setattr__(\"x\", 1)\n",
+    ),
+    (
+        "__delattr__ on an alias",
+        "b = builtins\nb.__delattr__(\"x\")\n",
+    ),
+    (
+        "module dict augmented assignment",
+        "builtins.__dict__ |= {}\n",
+    ),
+    ("module dict assignment", "builtins.__dict__ = {}\n"),
+    ("module dict del", "del builtins.__dict__\n"),
+    (
+        "__builtins__ module dict assignment",
+        "__builtins__.__dict__ = {}\n",
+    ),
+    ("__builtins__ assignment", "__builtins__ = {\"x\": 1}\n"),
+    (
+        "__builtins__ rebound to a copy with a fake isinstance",
+        "__builtins__ = {**vars(builtins), \"isinstance\": fake}\n",
+    ),
+    ("__builtins__ augmented assignment", "__builtins__ += 1\n"),
+    (
+        "__builtins__ annotated assignment",
+        "__builtins__: dict = {}\n",
+    ),
+    ("__builtins__ del", "del __builtins__\n"),
+    ("__builtins__ import", "import __builtins__\n"),
+    ("__builtins__ import as", "import x as __builtins__\n"),
+    ("__builtins__ from import", "from m import __builtins__\n"),
+    (
+        "__builtins__ from import as",
+        "from m import y as __builtins__\n",
+    ),
+    ("__builtins__ def", "def __builtins__():\n    pass\n"),
+    ("__builtins__ class", "class __builtins__:\n    pass\n"),
+    ("__builtins__ parameter", "def f(__builtins__):\n    pass\n"),
+    ("__builtins__ global", "def f():\n    global __builtins__\n"),
+    (
+        "__builtins__ for target",
+        "for __builtins__ in range(3):\n    pass\n",
+    ),
+    ("__builtins__ walrus", "(__builtins__ := {})\n"),
+    (
+        "__builtins__ with as",
+        "with open(\"f\") as __builtins__:\n    pass\n",
+    ),
+    (
+        "__builtins__ lambda parameter",
+        "f = lambda __builtins__: 0\n",
+    ),
+];
+
+#[test]
+fn a_patch_naming_no_single_builtin_gives_every_builtin_chain_a_display_only_fix() {
+    for (label, form) in EVERY_BUILTIN_REBOUND_FORMS {
+        let source = format!("{form}{CHAIN}");
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::DisplayOnly),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_patch_naming_no_single_builtin_gives_a_safe_class_chain_a_display_only_fix() {
+    for (label, form) in EVERY_BUILTIN_REBOUND_FORMS {
+        let source = format!(
+            "{form}\n\nclass Shape:\n    pass\n\n\n{}",
+            class_chain("Shape")
+        );
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::DisplayOnly),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_patch_naming_no_single_builtin_gives_every_builtin_type_a_display_only_fix() {
+    for class in [
+        "int",
+        "str",
+        "bytes",
+        "float",
+        "complex",
+        "bool",
+        "list",
+        "tuple",
+        "dict",
+        "set",
+        "frozenset",
+        "bytearray",
+        "type",
+        "object",
+    ] {
+        let source = format!(
+            "__builtins__[name] = 1\n{}",
+            isinstance_chain(&[class, "str", "bytes"])
+        );
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::DisplayOnly),
+            "{class}"
+        );
+    }
+}
+
+#[test]
+fn a_patch_naming_no_single_builtin_keeps_the_rewrite_attached_to_the_display_only_fix() {
+    for (label, form) in EVERY_BUILTIN_REBOUND_FORMS {
+        let source = format!("{form}{CHAIN}");
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "{label}: {diagnostics:?}\n{source}");
+        let fix = diagnostics[0]
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: the rewrite is attached to:\n{source}"));
+        assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{label}");
+        let [edit] = fix.edits() else {
+            panic!("{label}: one edit is expected, got {:?}", fix.edits());
+        };
+        assert_eq!(edit.content, CHAIN_MATCH.trim_end(), "{label}");
+    }
+}
+
+#[test]
+fn a_patch_naming_no_single_builtin_beats_an_unsafe_class() {
+    let source = format!(
+        "__builtins__[name] = 1\n{}",
+        isinstance_chain(&["int", "numbers.Number", "str"])
+    );
+    assert_applicability(&source, Applicability::DisplayOnly);
+}
+
+#[test]
+fn a_rebound_builtins_namespace_is_never_fixed_by_a_plain_or_an_unsafe_run() {
+    let source = format!("__builtins__ = {{**vars(builtins), \"isinstance\": fake}}\n\n\n{CHAIN}");
+    for unsafe_fixes in [false, true] {
+        let result = fixed(&source, unsafe_fixes);
+        assert_eq!(result.fixed, 0, "unsafe_fixes {unsafe_fixes}");
+        assert_eq!(result.source, source, "unsafe_fixes {unsafe_fixes}");
+    }
+}
+
+#[test]
+fn a_builtin_patched_by_a_subscript_store_is_never_fixed_by_a_plain_run() {
+    let source = format!("__builtins__[\"int\"] = (bool, str)\n\n\n{CHAIN}");
+
+    let plain = fixed(&source, false);
+    assert_eq!(plain.fixed, 0);
+    assert_eq!(plain.source, source);
+
+    let with_unsafe = fixed(&source, true);
+    assert_eq!(with_unsafe.fixed, 1);
+    assert!(with_unsafe.source.contains("match x:"));
+}
+
+/// Statements that read the builtins, or store somewhere else, and so change no result.
+const HARMLESS_FORMS: &[(&str, &str)] = &[
+    ("import builtins as an alias", "import builtins as b\n"),
+    (
+        "alias attribute load",
+        "import builtins as b\nvalue = b.int\n",
+    ),
+    ("builtins attribute load", "value = builtins.int\n"),
+    ("__builtins__ get", "value = __builtins__.get(\"int\")\n"),
+    ("__builtins__ keys", "names = __builtins__.keys()\n"),
+    ("__builtins__ copy", "copied = __builtins__.copy()\n"),
+    (
+        "__builtins__ subscript load",
+        "value = __builtins__[\"int\"]\n",
+    ),
+    (
+        "module dict subscript load",
+        "value = builtins.__dict__[\"int\"]\n",
+    ),
+    ("vars print", "print(vars(builtins))\n"),
+    ("vars get", "value = vars(builtins).get(\"int\")\n"),
+    (
+        "alias namespace reads",
+        "d = vars(builtins)\nvalue = d[\"int\"]\nother = d.get(\"str\")\n",
+    ),
+    (
+        "hasattr on builtins",
+        "value = hasattr(builtins, \"int\")\n",
+    ),
+    (
+        "getattr on builtins",
+        "value = getattr(builtins, \"int\")\n",
+    ),
+    (
+        "subscript store on an unrelated dict",
+        "d = {}\nd[\"int\"] = 1\n",
+    ),
+    (
+        "subscript store on a parameter",
+        "def f(d):\n    d[\"int\"] = 1\n",
+    ),
+    ("update on an unrelated dict", "d = {}\nd.update(other)\n"),
+    (
+        "setattr on an unrelated object",
+        "setattr(obj, \"int\", 1)\n",
+    ),
+    ("delattr on an unrelated object", "delattr(obj, \"int\")\n"),
+    (
+        "setattr with the builtins as the value",
+        "setattr(obj, \"int\", builtins)\n",
+    ),
+    (
+        "subscript store on the vars of another object",
+        "vars(other)[\"int\"] = 1\n",
+    ),
+    (
+        "subscript store on vars of nothing",
+        "vars()[\"int\"] = 1\n",
+    ),
+    (
+        "subscript store on the dict of another object",
+        "obj.__dict__[\"int\"] = 1\n",
+    ),
+    (
+        "update on the vars of another object",
+        "vars(other).update({\"int\": 1})\n",
+    ),
+    (
+        "subscript store on a copy of the builtins namespace",
+        "copied = dict(vars(builtins))\ncopied[\"int\"] = 1\n",
+    ),
+    (
+        "attribute store on a copy of a builtins attribute",
+        "target = builtins.int\ntarget.x = 1\n",
+    ),
+    (
+        "attribute store on another object",
+        "obj.int = 1\nobj.__dict__ = {}\n",
+    ),
+];
+
+#[test]
+fn reading_the_builtins_or_storing_elsewhere_keeps_the_fix_safe() {
+    for (label, form) in HARMLESS_FORMS {
+        let source = format!("{form}{CHAIN}");
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Safe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn reading_the_builtins_or_storing_elsewhere_keeps_a_safe_class_safe() {
+    for (label, form) in HARMLESS_FORMS {
+        let source = format!(
+            "{form}\n\nclass Shape:\n    pass\n\n\n{}",
+            class_chain("Shape")
+        );
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Safe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn an_import_of_builtins_as_an_alias_keeps_the_rewrite_applied_by_a_plain_run() {
+    let source = format!("import builtins as b\nvalue = b.int\n\n\n{CHAIN}");
+
+    let result = fixed(&source, false);
+
+    assert_eq!(result.fixed, 1);
+    assert!(result.source.contains("match x:"));
 }
 
 // Applicability: safe classes

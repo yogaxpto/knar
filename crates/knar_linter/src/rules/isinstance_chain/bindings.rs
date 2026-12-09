@@ -9,21 +9,55 @@
 //! What binds a name: assignment, annotated and augmented assignment targets, `del` targets,
 //! `for` and comprehension targets, `with ... as`, `except ... as`, `:=`, `import` and `from`
 //! imports (`import a.b` binds `a`), `def`, `async def` and `class` names, parameters of
-//! functions and lambdas, `global` and `nonlocal` declarations, match captures, type parameters,
-//! `type` aliases, and a store or `del` on an attribute of `builtins` or `__builtins__`. A star
-//! import is recorded as such, since it may bind any name. Not detected: `globals()[...]`,
-//! `setattr`, `exec` and patching from another module.
+//! functions and lambdas, `global` and `nonlocal` declarations, match captures, type parameters
+//! and `type` aliases. A star import is recorded as such, since it may bind any name.
+//!
+//! Builtins patched through the builtins module also bind. A *module reference* is the name
+//! `builtins`, the name `__builtins__` or an alias; a *namespace* is the name `__builtins__`,
+//! `M.__dict__`, `vars(M)` for a module reference `M`, or an alias:
+//!
+//! - `M.x = ...`, `M.x += ...` and `del M.x` bind `x`; a store or `del` of `M.__dict__` itself
+//!   rebinds every builtin;
+//! - `N[k] = ...`, `N[k] += ...` and `del N[k]` for a namespace `N`, and `setattr(M, k, v)` and
+//!   `delattr(M, k)`, bind `k` when it is a string literal (implicit concatenation included),
+//!   and rebind every builtin for any other key;
+//! - a call of `N.update`, `N.setdefault`, `N.pop`, `N.popitem`, `N.clear`, `N.__setitem__`,
+//!   `N.__delitem__`, `M.__setattr__` or `M.__delattr__` rebinds every builtin;
+//! - any binding of the name `__builtins__` rebinds every builtin.
+//!
+//! An *alias* is a name bound by `import builtins as X`, or by `X = E`, `X: T = E` or `(X := E)`
+//! with `E` a module reference or a namespace, followed to a fixed point across every scope and
+//! wherever the statement sits in the file. Rebinding every builtin makes
+//! [`ModuleBindings::is_bound`] true for every name.
+//!
+//! Not detected: aliases made by tuple unpacking, `sys.modules["builtins"]`,
+//! `importlib.import_module`, `getattr` or a value passed through a function; `globals()[...]`,
+//! `vars()[...]`, `exec` and `eval`; and patching from another module.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use knar_python::ast::visitor::{self, Visitor};
 use knar_python::ast::{
-    Alias, ExceptHandler, Expr, ExprContext, ModModule, Parameter, Pattern, Stmt, StmtClassDef,
-    TypeParam,
+    Alias, ExceptHandler, Expr, ExprCall, ExprContext, ModModule, Parameter, Pattern, Stmt,
+    StmtClassDef, TypeParam,
 };
 
-/// The modules whose attributes are the builtins: a store on one binds the builtin name.
-const BUILTINS_MODULES: [&str; 2] = ["builtins", "__builtins__"];
+/// The name of the builtins module.
+const BUILTINS_MODULE: &str = "builtins";
+
+/// The name that holds the builtins namespace of a module: a dict in an imported module.
+const BUILTINS_NAMESPACE: &str = "__builtins__";
+
+/// The methods of a dict that change it.
+const MUTATING_METHODS: [&str; 7] = [
+    "update",
+    "setdefault",
+    "pop",
+    "popitem",
+    "clear",
+    "__setitem__",
+    "__delitem__",
+];
 
 /// What the module does with one name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -39,6 +73,8 @@ struct Binding {
 pub(crate) struct ModuleBindings {
     names: HashMap<String, Binding>,
     star_import: bool,
+    /// Whether the module may rebind any builtin, which makes every name bound.
+    every_builtin_rebound: bool,
 }
 
 impl ModuleBindings {
@@ -46,15 +82,16 @@ impl ModuleBindings {
     pub(crate) fn of(module: &ModModule) -> Self {
         let mut census = Census {
             bindings: Self::default(),
+            aliases: Aliases::of(module),
             scope_depth: 0,
         };
         census.visit_body(&module.body);
         census.bindings
     }
 
-    /// Whether `name` is bound anywhere in the module.
+    /// Whether `name` is bound anywhere in the module, or the module may rebind any builtin.
     pub(crate) fn is_bound(&self, name: &str) -> bool {
-        self.names.contains_key(name)
+        self.every_builtin_rebound || self.names.contains_key(name)
     }
 
     /// Whether `name` is bound by exactly one `class` statement that is in module scope, has no
@@ -71,23 +108,137 @@ impl ModuleBindings {
         self.star_import
     }
 
-    /// Records one binding of `name`.
-    fn bind(&mut self, name: &str) {
-        self.names.entry(name.to_string()).or_default().count += 1;
+    /// Records that the module may rebind any builtin.
+    fn rebind_every_builtin(&mut self) {
+        self.every_builtin_rebound = true;
+    }
+
+    /// Records one binding of `name`; binding `__builtins__` rebinds every builtin.
+    fn bind(&mut self, name: &str) -> &mut Binding {
+        if name == BUILTINS_NAMESPACE {
+            self.rebind_every_builtin();
+        }
+        let binding = self.names.entry(name.to_string()).or_default();
+        binding.count += 1;
+        binding
     }
 
     /// Records a `class` statement binding `name`; `plain_module_class` tells whether it is a
     /// plain module-scope class, which only counts when it is the first binding.
     fn bind_class(&mut self, name: &str, plain_module_class: bool) {
-        let binding = self.names.entry(name.to_string()).or_default();
-        binding.count += 1;
+        let binding = self.bind(name);
         binding.plain_module_class = plain_module_class && binding.count == 1;
+    }
+}
+
+/// The names that stand for the builtins module or its namespace.
+#[derive(Default)]
+struct Aliases(HashSet<String>);
+
+impl Aliases {
+    /// Finds the aliases of `module`, following alias of alias to a fixed point.
+    fn of(module: &ModModule) -> Self {
+        let mut finder = AliasFinder::default();
+        loop {
+            let known = finder.aliases.0.len();
+            finder.visit_body(&module.body);
+            if finder.aliases.0.len() == known {
+                return finder.aliases;
+            }
+        }
+    }
+
+    /// Whether `expr` is the builtins module: `builtins`, `__builtins__` or an alias.
+    fn is_module(&self, expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Name(name) if matches!(name.id.as_str(), BUILTINS_MODULE | BUILTINS_NAMESPACE)
+                || self.0.contains(name.id.as_str())
+        )
+    }
+
+    /// Whether `expr` is the builtins namespace: `__builtins__`, an alias, `M.__dict__` or
+    /// `vars(M)` for a module `M`.
+    fn is_namespace(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Name(name) => {
+                name.id.as_str() == BUILTINS_NAMESPACE || self.0.contains(name.id.as_str())
+            }
+            Expr::Attribute(attribute) => {
+                attribute.attr.as_str() == "__dict__" && self.is_module(&attribute.value)
+            }
+            Expr::Call(call) => match (&*call.func, &*call.arguments.args) {
+                (Expr::Name(func), [module]) => {
+                    func.id.as_str() == "vars"
+                        && call.arguments.keywords.is_empty()
+                        && self.is_module(module)
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a name bound to `value` is an alias.
+    fn aliases_value(&self, value: &Expr) -> bool {
+        self.is_module(value) || self.is_namespace(value)
+    }
+
+    /// Records `target` as an alias when it is a plain name and `value` is aliased.
+    fn insert(&mut self, target: &Expr, value: &Expr) {
+        if let Expr::Name(name) = target
+            && self.aliases_value(value)
+        {
+            self.0.insert(name.id.to_string());
+        }
+    }
+}
+
+/// Walks a module once and records the aliases it makes.
+#[derive(Default)]
+struct AliasFinder {
+    aliases: Aliases,
+}
+
+impl<'a> Visitor<'a> for AliasFinder {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Import(import) => {
+                for alias in &import.names {
+                    if let Some(asname) = &alias.asname
+                        && alias.name.as_str() == BUILTINS_MODULE
+                    {
+                        self.aliases.0.insert(asname.to_string());
+                    }
+                }
+            }
+            Stmt::Assign(assign) => {
+                for target in &assign.targets {
+                    self.aliases.insert(target, &assign.value);
+                }
+            }
+            Stmt::AnnAssign(assign) => {
+                if let Some(value) = &assign.value {
+                    self.aliases.insert(&assign.target, value);
+                }
+            }
+            _ => {}
+        }
+        visitor::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        if let Expr::Named(named) = expr {
+            self.aliases.insert(&named.target, &named.value);
+        }
+        visitor::walk_expr(self, expr);
     }
 }
 
 /// Walks a module and records every binding in `bindings`.
 struct Census {
     bindings: ModuleBindings,
+    aliases: Aliases,
     /// How many function and class bodies the walk is inside of; 0 is module scope.
     scope_depth: usize,
 }
@@ -102,6 +253,39 @@ impl Census {
             .is_some_and(|arguments| !arguments.keywords.is_empty());
         let plain = self.scope_depth == 0 && class.decorator_list.is_empty() && !has_keywords;
         self.bindings.bind_class(class.name.as_str(), plain);
+    }
+
+    /// Records a patch of the builtins through the key `key`: the builtin it names when it is a
+    /// string literal, every builtin otherwise.
+    fn bind_key(&mut self, key: Option<&Expr>) {
+        match key {
+            Some(Expr::StringLiteral(literal)) => {
+                self.bindings.bind(literal.value.to_str());
+            }
+            _ => self.bindings.rebind_every_builtin(),
+        }
+    }
+
+    /// Records the builtins a call patches: `setattr` and `delattr` on the builtins module and
+    /// the mutating methods of its namespace.
+    fn bind_call(&mut self, call: &ExprCall) {
+        match (&*call.func, &*call.arguments.args) {
+            (Expr::Name(func), [module, rest @ ..])
+                if matches!(func.id.as_str(), "setattr" | "delattr")
+                    && self.aliases.is_module(module) =>
+            {
+                self.bind_key(rest.first());
+            }
+            (Expr::Attribute(method), _)
+                if (MUTATING_METHODS.contains(&method.attr.as_str())
+                    && self.aliases.is_namespace(&method.value))
+                    || (matches!(method.attr.as_str(), "__setattr__" | "__delattr__")
+                        && self.aliases.is_module(&method.value)) =>
+            {
+                self.bindings.rebind_every_builtin();
+            }
+            _ => {}
+        }
     }
 
     /// Records the name a `from ... import` alias binds, or the star import.
@@ -165,13 +349,20 @@ impl<'a> Visitor<'a> for Census {
             }
             Expr::Attribute(attribute)
                 if matches!(attribute.ctx, ExprContext::Store | ExprContext::Del)
-                    && matches!(
-                        &*attribute.value,
-                        Expr::Name(root) if BUILTINS_MODULES.contains(&root.id.as_str())
-                    ) =>
+                    && self.aliases.is_module(&attribute.value) =>
             {
                 self.bindings.bind(attribute.attr.as_str());
+                if attribute.attr.as_str() == "__dict__" {
+                    self.bindings.rebind_every_builtin();
+                }
             }
+            Expr::Subscript(subscript)
+                if matches!(subscript.ctx, ExprContext::Store | ExprContext::Del)
+                    && self.aliases.is_namespace(&subscript.value) =>
+            {
+                self.bind_key(Some(&subscript.slice));
+            }
+            Expr::Call(call) => self.bind_call(call),
             _ => {}
         }
         visitor::walk_expr(self, expr);
