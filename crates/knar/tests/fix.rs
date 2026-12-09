@@ -35,6 +35,65 @@ def handle(status):
             fail(status)
 ";
 
+/// `SECTION_6` rewritten to a dict dispatch (a target below 3.10): the keys run from the
+/// last compared value to the first.
+const SECTION_6_DISPATCH: &str = "\
+def handle(status):
+    {
+        503: lambda: retry(),
+        502: lambda: retry(),
+        500: lambda: retry(),
+        410: lambda: handle_missing(),
+        404: lambda: handle_missing(),
+        200: lambda: handle_ok(),
+    }.get(status, lambda: fail(status))()
+";
+
+/// The line printed when the only fixes are unsafe.
+const NO_FIXES: &str = "No fixes available \
+    (1 hidden fix can be enabled with the `--unsafe-fixes` option).\n";
+
+const DISPATCH_MESSAGE: &str = "Convert `if`/`elif` chain on `status` to a dict dispatch";
+
+/// Three call arms without an `else`, in a function: the default is `lambda: None`.
+const CALLS_WITHOUT_ELSE: &str = "\
+def handle(status):
+    if status == 200:
+        handle_ok()
+    elif status == 404:
+        handle_missing()
+    elif status == 500:
+        retry()
+";
+
+const CALLS_WITHOUT_ELSE_DISPATCH: &str = "\
+def handle(status):
+    {
+        500: lambda: retry(),
+        404: lambda: handle_missing(),
+        200: lambda: handle_ok(),
+    }.get(status, lambda: None)()
+";
+
+/// Arms that `return` calls and an `else` that returns: the dispatch is returned.
+const RETURNED_CALLS: &str = "\
+def handle(status):
+    if status == 200:
+        return ok()
+    elif status == 404:
+        return missing()
+    else:
+        return fail(status)
+";
+
+const RETURNED_CALLS_DISPATCH: &str = "\
+def handle(status):
+    return {
+        404: lambda: missing(),
+        200: lambda: ok(),
+    }.get(status, lambda: fail(status))()
+";
+
 /// Three arms at the top level, all `pass`.
 const CHAIN: &str = "\
 if status == 200:
@@ -183,6 +242,20 @@ def handle(status):
             return 2
         case _:
             return 3
+";
+
+/// Three `==` literal keys, literal returns and a literal `else`: Ruff's SIM116 reports it,
+/// so knar leaves it alone on a target below 3.10.
+const SIM116_CHAIN: &str = "\
+def handle(status):
+    if status == 200:
+        return 1
+    elif status == 404:
+        return 2
+    elif status == 500:
+        return 3
+    else:
+        return 4
 ";
 
 /// Runs `knar check <args>` with `dir` as the working directory.
@@ -404,13 +477,218 @@ fn fix_leaves_a_chain_without_a_fix_alone_and_reports_it() {
 #[test]
 fn fix_honours_the_target_version() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py37"]);
+
+    assert_eq!(stdout(&output), "All checks passed!\n");
+    assert_eq!(exit_code(&output), Some(0));
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6);
+}
+
+#[test]
+fn fix_leaves_a_chain_of_pass_arms_alone_on_py39() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "a.py", CHAIN);
 
-    let output = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py39"]);
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
 
     assert_eq!(stdout(&output), "All checks passed!\n");
     assert_eq!(exit_code(&output), Some(0));
     assert_eq!(read(tmp.path(), "a.py"), CHAIN);
+}
+
+// Dict dispatch (a target below 3.10)
+
+#[test]
+fn fix_alone_leaves_the_dispatch_chain_on_py39_and_reports_it() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py39"]);
+
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6);
+    assert_eq!(
+        stdout(&output),
+        format!("a.py:2:5: KNR001 {DISPATCH_MESSAGE}\nFound 1 error.\n{NO_FIXES}"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+#[test]
+fn fix_with_unsafe_fixes_rewrites_the_section_6_example_to_a_dict_dispatch_on_py39() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6_DISPATCH);
+    assert_eq!(
+        stdout(&output),
+        "Found 1 error (1 fixed, 0 remaining).\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(0));
+    assert_eq!(python_compiles(&tmp.path().join("a.py")), Ok(()));
+}
+
+#[test]
+fn fix_with_unsafe_fixes_rewrites_to_a_dict_dispatch_on_py38_too() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py38",
+        ],
+    );
+
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6_DISPATCH);
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn a_check_after_the_dispatch_fix_is_clean_and_a_second_fix_changes_nothing() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+    check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+    let after_first = read(tmp.path(), "a.py");
+    assert_eq!(after_first, SECTION_6_DISPATCH);
+
+    let check = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+    let second = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    assert_eq!(stdout(&check), "All checks passed!\n");
+    assert_eq!(exit_code(&check), Some(0));
+    assert_eq!(stdout(&second), "All checks passed!\n");
+    assert_eq!(exit_code(&second), Some(0));
+    assert_eq!(read(tmp.path(), "a.py"), after_first);
+}
+
+#[test]
+fn fix_with_unsafe_fixes_uses_a_none_default_when_the_chain_has_no_else() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CALLS_WITHOUT_ELSE);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    assert_eq!(read(tmp.path(), "a.py"), CALLS_WITHOUT_ELSE_DISPATCH);
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn fix_with_unsafe_fixes_returns_the_dispatch_of_a_chain_of_returns() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", RETURNED_CALLS);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    assert_eq!(read(tmp.path(), "a.py"), RETURNED_CALLS_DISPATCH);
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
+    assert_eq!(python_compiles(&tmp.path().join("a.py")), Ok(()));
+}
+
+#[test]
+fn fix_with_unsafe_fixes_leaves_a_chain_that_returns_literals_alone_on_py39() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SIM116_CHAIN);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    assert_eq!(stdout(&output), "All checks passed!\n");
+    assert_eq!(exit_code(&output), Some(0));
+    assert_eq!(read(tmp.path(), "a.py"), SIM116_CHAIN);
+}
+
+#[test]
+fn fix_with_unsafe_fixes_still_writes_a_match_on_py310() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py310",
+        ],
+    );
+
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6_FIXED);
+    assert_eq!(exit_code(&output), Some(0), "stderr: {}", stderr(&output));
 }
 
 // Writing
@@ -830,6 +1108,70 @@ fn diff_prints_a_unified_diff_and_writes_nothing() {
     assert_eq!(stderr(&output), "Would fix 1 error.\n");
     assert_eq!(exit_code(&output), Some(1));
     assert_eq!(read(tmp.path(), "a.py"), CHAIN);
+}
+
+#[test]
+fn diff_on_py39_prints_no_dispatch_and_names_the_hidden_fix() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(tmp.path(), &["a.py", "--diff", "--target-version", "py39"]);
+
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        stderr(&output),
+        "No errors would be fixed (1 fix available with `--unsafe-fixes`).\n"
+    );
+    assert_eq!(exit_code(&output), Some(0));
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6);
+}
+
+#[test]
+fn diff_with_unsafe_fixes_on_py39_prints_the_dispatch_and_writes_nothing() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SECTION_6);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--diff",
+            "--unsafe-fixes",
+            "--target-version",
+            "py39",
+        ],
+    );
+
+    let out = stdout(&output);
+    assert!(out.starts_with("--- a.py\n+++ a.py\n@@"), "stdout: {out:?}");
+    let removed: Vec<&str> = out
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.strip_prefix('-'))
+        .collect();
+    let added: Vec<&str> = out
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.strip_prefix('+'))
+        .collect();
+    assert_eq!(
+        removed,
+        SECTION_6.lines().skip(1).collect::<Vec<_>>(),
+        "stdout: {out}"
+    );
+    assert_eq!(
+        added,
+        SECTION_6_DISPATCH.lines().skip(1).collect::<Vec<_>>(),
+        "stdout: {out}"
+    );
+    assert!(!out.contains("match"), "stdout: {out}");
+    assert!(
+        out.contains("+        200: lambda: handle_ok(),\n"),
+        "stdout: {out}"
+    );
+    assert_eq!(stderr(&output), "Would fix 1 error.\n");
+    assert_eq!(exit_code(&output), Some(1));
+    assert_eq!(read(tmp.path(), "a.py"), SECTION_6);
 }
 
 #[test]

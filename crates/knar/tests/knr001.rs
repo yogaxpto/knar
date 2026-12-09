@@ -9,6 +9,8 @@ use std::process::{Command, Output};
 use serde_json::{Value, json};
 
 const MESSAGE: &str = "Convert `if`/`elif` chain on `status` to `match`";
+/// The message on a target below 3.10, where the fix is a dict dispatch.
+const DISPATCH_MESSAGE: &str = "Convert `if`/`elif` chain on `status` to a dict dispatch";
 
 /// Three arms (`if`, `elif`, `elif`) comparing `status`, at the top level.
 const CHAIN: &str = "\
@@ -29,6 +31,20 @@ def handle(status):
         return 2
     else:
         return 3
+";
+
+/// Three `==` literal keys, literal returns and a literal `else`: Ruff's SIM116 reports it,
+/// so knar leaves it alone on a target below 3.10.
+const SIM116_CHAIN: &str = "\
+def handle(status):
+    if status == 200:
+        return 1
+    elif status == 404:
+        return 2
+    elif status == 500:
+        return 3
+    else:
+        return 4
 ";
 
 /// Two arms: too short to report.
@@ -91,6 +107,40 @@ match status:
     case 500:
         pass";
 
+/// The line printed when the only fixes are unsafe.
+const NO_FIXES: &str = "No fixes available \
+    (1 hidden fix can be enabled with the `--unsafe-fixes` option).\n";
+
+/// Three arms of one call each, no `else`, at the top level: a dict dispatch on 3.8 and
+/// 3.9.
+const DISPATCH_CHAIN: &str = "\
+if status == 200:
+    handle_ok()
+elif status == 404:
+    handle_missing()
+elif status == 500:
+    retry()
+";
+
+/// The dispatch `DISPATCH_CHAIN` is rewritten to (the edit ends at the last `retry()`).
+const DISPATCH_CHAIN_AS_DISPATCH: &str = "\
+{
+    500: lambda: retry(),
+    404: lambda: handle_missing(),
+    200: lambda: handle_ok(),
+}.get(status, lambda: None)()";
+
+/// The last arm holds two statements: no dispatch can be built.
+const TWO_STATEMENT_ARM_CHAIN: &str = "\
+if status == 200:
+    handle_ok()
+elif status == 404:
+    handle_missing()
+elif status == 500:
+    log()
+    retry()
+";
+
 /// Runs `knar check <args>` with `dir` as the working directory.
 fn check_in(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_knar"))
@@ -139,6 +189,18 @@ fn assert_reported(output: &Output, location: &str) {
     assert_eq!(
         stdout(output),
         format!("{location}: KNR001 [*] {MESSAGE}\nFound 1 error.\n{HINT}"),
+        "stderr: {}",
+        stderr(output)
+    );
+    assert_eq!(exit_code(output), Some(1));
+}
+
+/// Asserts the run reported exactly one finding at `location` with the dict dispatch
+/// message, unmarked, with the hidden-fix hint, and exited 1.
+fn assert_dispatch_reported(output: &Output, location: &str) {
+    assert_eq!(
+        stdout(output),
+        format!("{location}: KNR001 {DISPATCH_MESSAGE}\nFound 1 error.\n{NO_FIXES}"),
         "stderr: {}",
         stderr(output)
     );
@@ -440,13 +502,141 @@ fn a_duplicate_literal_chain_prints_the_duplicate_message() {
 // Target version flag
 
 #[test]
-fn target_version_py39_does_not_report() {
+fn target_version_py39_does_not_report_a_chain_of_pass_arms() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "a.py", CHAIN);
 
     let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
 
     assert_clean(&output);
+}
+
+#[test]
+fn target_version_py39_reports_a_dict_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("a.py")).expect("the file is read"),
+        DISPATCH_CHAIN
+    );
+}
+
+#[test]
+fn target_version_py38_reports_a_dict_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py38"]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn target_version_py37_does_not_report_a_dispatchable_chain() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py37"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn target_version_py39_marks_the_dispatch_with_unsafe_fixes_enabled() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(
+        tmp.path(),
+        &["a.py", "--target-version", "py39", "--unsafe-fixes"],
+    );
+
+    assert_eq!(
+        stdout(&output),
+        format!("a.py:1:1: KNR001 [*] {DISPATCH_MESSAGE}\nFound 1 error.\n{HINT}"),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+    // `--unsafe-fixes` alone writes nothing.
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("a.py")).expect("the file is read"),
+        DISPATCH_CHAIN
+    );
+}
+
+#[test]
+fn target_version_py39_does_not_report_a_chain_with_a_two_statement_arm() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", TWO_STATEMENT_ARM_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn target_version_py39_does_not_report_a_chain_that_returns_literals() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", SIM116_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn target_version_py310_prints_the_match_message_and_no_dict_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py310"]);
+
+    assert_reported(&output, "a.py:1:1");
+    assert!(
+        !stdout(&output).contains("dict dispatch"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn json_on_py39_reports_the_dispatch_message_and_an_unsafe_fix() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--target-version",
+            "py39",
+            "--output-format",
+            "json",
+        ],
+    );
+
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["code"], "KNR001");
+    assert_eq!(items[0]["message"], DISPATCH_MESSAGE);
+    assert_eq!(items[0]["location"], json!({"row": 1, "column": 1}));
+    assert_eq!(items[0]["end_location"], json!({"row": 1, "column": 18}));
+    // The edit spans the whole `if` statement: from 1:1 to the end of `retry()`.
+    assert_eq!(items[0]["fix"]["applicability"], "unsafe");
+    assert_eq!(
+        items[0]["fix"]["edits"],
+        json!([{
+            "content": DISPATCH_CHAIN_AS_DISPATCH,
+            "location": {"row": 1, "column": 1},
+            "end_location": {"row": 6, "column": 12},
+        }])
+    );
 }
 
 #[test]
@@ -524,14 +714,14 @@ fn no_pyproject_uses_the_default_target_version() {
 }
 
 #[test]
-fn requires_python_below_310_in_a_parent_directory_does_not_report() {
+fn requires_python_below_310_in_a_parent_directory_reports_the_dispatch() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
-    write(tmp.path(), "sub/a.py", CHAIN);
+    write(tmp.path(), "sub/a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &["."]);
 
-    assert_clean(&output);
+    assert_dispatch_reported(&output, "sub/a.py:1:1");
 }
 
 #[test]
@@ -577,13 +767,23 @@ fn a_nearer_pyproject_without_requires_python_ends_the_search_and_uses_the_defau
 fn each_directory_uses_its_own_requires_python() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "old/pyproject.toml", &pyproject(">=3.9"));
-    write(tmp.path(), "old/a.py", CHAIN);
+    write(tmp.path(), "old/a.py", DISPATCH_CHAIN);
     write(tmp.path(), "new/pyproject.toml", &pyproject(">=3.12"));
-    write(tmp.path(), "new/a.py", CHAIN);
+    write(tmp.path(), "new/a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &["."]);
 
-    assert_reported(&output, "new/a.py:1:1");
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("new/a.py:1:1: KNR001 [*] {MESSAGE}\n")),
+        "stdout: {out}"
+    );
+    assert!(
+        out.contains(&format!("old/a.py:1:1: KNR001 {DISPATCH_MESSAGE}\n")),
+        "stdout: {out}"
+    );
+    assert!(out.contains("Found 2 errors.\n"), "stdout: {out}");
+    assert_eq!(exit_code(&output), Some(1));
 }
 
 #[test]
@@ -601,31 +801,75 @@ fn the_flag_overrides_the_pyproject() {
 fn the_flag_below_310_overrides_a_newer_pyproject() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "pyproject.toml", &pyproject(">=3.12"));
-    write(tmp.path(), "sub/a.py", CHAIN);
+    write(tmp.path(), "sub/a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &[".", "--target-version", "py39"]);
 
+    assert_dispatch_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn the_flag_below_38_overrides_a_newer_pyproject() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "sub/a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &[".", "--target-version", "py37"]);
+
     assert_clean(&output);
+}
+
+#[test]
+fn the_flag_above_a_pyproject_below_310_switches_to_the_match() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.8"));
+    write(tmp.path(), "sub/a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &[".", "--target-version", "py311"]);
+
+    assert_reported(&output, "sub/a.py:1:1");
 }
 
 // requires-python without a lower bound
 
 #[test]
-fn requires_python_below_310_does_not_report() {
+fn requires_python_below_310_reports_the_dispatch() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "pyproject.toml", &pyproject("<3.10"));
-    write(tmp.path(), "a.py", CHAIN);
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &["."]);
 
-    assert_clean(&output);
+    assert_dispatch_reported(&output, "a.py:1:1");
 }
 
 #[test]
-fn requires_python_up_to_39_does_not_report() {
+fn requires_python_up_to_39_reports_the_dispatch() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "pyproject.toml", &pyproject("<=3.9"));
-    write(tmp.path(), "a.py", CHAIN);
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_up_to_38_reports_the_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<=3.8"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_below_38_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject("<3.8"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &["."]);
 
@@ -633,14 +877,58 @@ fn requires_python_up_to_39_does_not_report() {
 }
 
 #[test]
-fn requires_python_excluding_310_below_311_does_not_report() {
+fn requires_python_excluding_310_below_311_reports_the_dispatch() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
     write(tmp.path(), "pyproject.toml", &pyproject("!=3.10.*, <3.11"));
-    write(tmp.path(), "a.py", CHAIN);
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_from_38_reports_the_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.8"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_from_39_reports_the_dispatch() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_dispatch_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn requires_python_from_37_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.7"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
 
     let output = check_in(tmp.path(), &["."]);
 
     assert_clean(&output);
+}
+
+#[test]
+fn requires_python_from_310_prints_the_match_message() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.10"));
+    write(tmp.path(), "a.py", DISPATCH_CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "a.py:1:1");
 }
 
 #[test]

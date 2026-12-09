@@ -1,0 +1,44 @@
+---
+source: crates/knar_linter/src/rules/if_chain_to_match/dispatch_tests.rs
+expression: "render(FIXTURE, &diagnostics)"
+---
+47:5-47:22 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+64:5-64:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+76:5-76:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+88:5-88:24 KNR001 Convert `if`/`elif` chain on `obj.kind` to a dict dispatch
+100:5-100:27 KNR001 Convert `if`/`elif` chain on `obj.left.kind` to a dict dispatch
+115:9-115:24 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+131:5-131:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+143:5-143:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+163:5-163:22 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+175:5-175:23 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+187:5-187:21 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+199:5-199:22 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+211:5-211:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+225:5-225:28 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+237:5-237:28 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+249:5-249:25 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+261:5-261:25 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+273:5-273:35 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+285:5-285:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+299:5-299:24 KNR001 Convert `if`/`elif` chain on `obj.kind` to a dict dispatch
+311:5-311:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+323:5-323:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+335:5-335:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+347:5-347:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+359:5-359:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+371:5-371:25 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+383:5-383:35 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+395:5-395:24 KNR001 Convert `if`/`elif` chain on `obj.kind` to a dict dispatch
+407:5-407:28 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+419:5-419:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+431:5-431:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+441:5-441:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+451:5-451:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+463:5-463:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+476:9-476:23 KNR001 Convert `if`/`elif` chain on `value` to a dict dispatch
+492:13-492:27 KNR001 Convert `if`/`elif` chain on `value` to a dict dispatch
+512:13-512:27 KNR001 Convert `if`/`elif` chain on `value` to a dict dispatch
+526:5-526:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+539:5-539:20 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch
+559:9-559:24 KNR001 Convert `if`/`elif` chain on `status` to a dict dispatch

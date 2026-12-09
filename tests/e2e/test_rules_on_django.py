@@ -490,6 +490,63 @@ def test_fix_is_stable(knar_runs: KnarRuns) -> None:
 
 
 # --------------------------------------------------------------------------------------------------
+# KNR001 on Python 3.8 and 3.9: the dict dispatch fix
+
+
+PY39_FLAGS = ("--unsafe-fixes", "--target-version", "py39")
+
+
+@pytest.fixture(scope="module")
+def py39_run(knar_runs: KnarRuns, tmp_path_factory: pytest.TempPathFactory) -> FixRun:
+    """`--diff` and `--fix` with `--unsafe-fixes --target-version py39` over fresh copies.
+
+    Django's own minimum is above 3.10, so its chains get the `match` fix in the runs above; this
+    run asks for the dict dispatch instead. Django's test suite is not run on this tree.
+    """
+    return fix_run(
+        str(knar_release_bin()),
+        knar_runs.checkout,
+        knar_runs.corpus_state,
+        tmp_path_factory.mktemp("e2e-py39"),
+        PY39_FLAGS,
+    )
+
+
+def test_py39_dispatch_does_not_crash(py39_run: FixRun) -> None:
+    """KNR001 dispatch: `--diff` and `--fix` exit 0 or 1, no panic or internal error."""
+    runs = {
+        py39_run.command("check --diff"): py39_run.diff,
+        py39_run.command("check --fix"): py39_run.fix,
+        f"second {py39_run.command('check --fix')}": py39_run.fix_again,
+    }
+    for name, result in runs.items():
+        assert result.returncode in (0, 1), f"`knar {name}` crashed:\n{knar_output(result)}"
+        assert "error:" not in result.stderr, f"`knar {name}` failed:\n{knar_output(result)}"
+        markers = [marker for marker in CRASH_MARKERS if marker in result.stderr]
+        assert not markers, f"`knar {name}` printed {markers}:\n{knar_output(result)}"
+
+
+def test_py39_dispatch_fixed_files_compile(knar_runs: KnarRuns, py39_run: FixRun) -> None:
+    """KNR001 dispatch: every file the py39 `--fix --unsafe-fixes` changed compiles."""
+    command = py39_run.command("check --fix")
+    assert py39_run.changed, f"`knar {command}` changed nothing: the run proves nothing"
+    for version in (knar_runs.project.requires_python, "3.14"):
+        failures = cpython_failures(
+            interpreter(version), "compile", py39_run.fixed_root, py39_run.changed
+        )
+        assert not failures, (
+            f"files fixed by `knar {command}` that python{version} does not compile:\n{failures}"
+        )
+
+
+def test_py39_dispatch_fix_is_stable(py39_run: FixRun) -> None:
+    """KNR001 dispatch: a second py39 `--fix --unsafe-fixes` changes nothing."""
+    command = py39_run.command("check --fix")
+    moved = differing(py39_run.fixed_state, py39_run.fixed_again_state)
+    assert not moved, f"a second `knar {command}` changed files:\n{listing(moved)}"
+
+
+# --------------------------------------------------------------------------------------------------
 # 18.7
 
 
