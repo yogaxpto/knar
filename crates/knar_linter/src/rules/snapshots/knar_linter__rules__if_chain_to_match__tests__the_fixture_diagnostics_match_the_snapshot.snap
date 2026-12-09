@@ -1,0 +1,48 @@
+---
+source: crates/knar_linter/src/rules/if_chain_to_match.rs
+expression: "render(FIXTURE, &diagnostics)"
+---
+51:5-51:22 KNR001 Convert `if`/`elif` chain on `status` to `match`
+66:5-66:22 KNR001 Convert `if`/`elif` chain on `status` to `match`
+76:5-76:21 KNR001 Convert `if`/`elif` chain on `status` to `match`
+86:5-86:22 KNR001 Convert `if`/`elif` chain on `status` to `match`
+96:5-96:21 KNR001 Convert `if`/`elif` chain on `status` to `match`
+106:5-106:22 KNR001 Convert `if`/`elif` chain on `status` to `match`
+116:5-116:26 KNR001 Convert `if`/`elif` chain on `status` to `match`
+126:5-126:23 KNR001 Convert `if`/`elif` chain on `status` to `match`
+136:5-136:28 KNR001 Convert `if`/`elif` chain on `status` to `match`
+146:5-146:23 KNR001 Convert `if`/`elif` chain on `status` to `match`
+156:5-156:25 KNR001 Convert `if`/`elif` chain on `status` to `match`
+166:5-166:25 KNR001 Convert `if`/`elif` chain on `status` to `match`
+176:5-176:25 KNR001 Convert `if`/`elif` chain on `status` to `match`
+186:5-186:35 KNR001 Convert `if`/`elif` chain on `status` to `match`
+196:5-196:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+206:5-206:24 KNR001 Convert `if`/`elif` chain on `obj.kind` to `match`
+216:5-216:27 KNR001 Convert `if`/`elif` chain on `obj.left.kind` to `match`
+226:5-226:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+236:5-236:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+246:5-246:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+266:5-266:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+277:5-277:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+280:9-280:24 KNR001 Convert `if`/`elif` chain on `kind` to `match`
+295:5-295:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+301:9-301:24 KNR001 Convert `if`/`elif` chain on `status` to `match`
+311:5-311:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+325:5-325:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+335:5-335:22 KNR001 Convert `if`/`elif` chain on `status` to `match`
+348:5-348:23 KNR001 Convert `if`/`elif` chain on `status` to `match`
+358:5-358:23 KNR001 Convert `if`/`elif` chain on `status` to `match`
+368:5-368:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+378:5-378:28 KNR001 Convert `if`/`elif` chain on `status` to `match`
+388:5-389:29 KNR001 Convert `if`/`elif` chain on `status` to `match`
+399:5-399:20 KNR001 Convert `if`/`elif` chain on `status` to `match`
+411:5-411:20 KNR001 Convert `if`/`elif` chain on `status` to `match`; `1` is compared more than once
+421:5-421:20 KNR001 Convert `if`/`elif` chain on `status` to `match`; `0x1` is compared more than once
+431:5-431:22 KNR001 Convert `if`/`elif` chain on `status` to `match`; `'a'` is compared more than once
+441:5-441:23 KNR001 Convert `if`/`elif` chain on `status` to `match`; `b"a"` is compared more than once
+451:5-451:28 KNR001 Convert `if`/`elif` chain on `status` to `match`; `Color.RED` is compared more than once
+461:5-461:23 KNR001 Convert `if`/`elif` chain on `status` to `match`; `None` is compared more than once
+471:5-471:25 KNR001 Convert `if`/`elif` chain on `status` to `match`; `1` is compared more than once
+481:5-481:35 KNR001 Convert `if`/`elif` chain on `status` to `match`; `1` is compared more than once
+491:5-491:25 KNR001 Convert `if`/`elif` chain on `status` to `match`; `2` is compared more than once
+501:5-501:23 KNR001 Convert `if`/`elif` chain on `status` to `match`; `None` is compared more than once

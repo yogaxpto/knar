@@ -1,0 +1,1945 @@
+//! KNR001 `if-chain-to-match`: an `if`/`elif` chain that compares one subject against literals.
+//!
+//! [`analyze`] parses a chain into an [`IfChain`], the shape the fix (a later phase) rewrites into
+//! a `match` statement, and decides whether that rewrite is provably equivalent
+//! ([`Verdict::Fixable`]) or only worth reporting ([`Verdict::NoFix`]). [`check_if`] is the
+//! checker hook that reports it.
+//!
+//! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
+//! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
+//! plain name or attribute chain (so evaluating it once or once per branch is the same), and
+//! `== None/True/False` is reported without a fix (`match` compares those with `is`).
+
+use std::collections::HashSet;
+
+use knar_diagnostics::Diagnostic;
+use knar_python::ast::{BoolOp, CmpOp, Expr, Number, StmtIf, UnaryOp};
+use knar_python::text_size::{Ranged, TextRange, TextSize};
+use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
+
+use crate::checker::Checker;
+use crate::registry::Rule;
+
+/// Fewest arms (`if`, `elif`s and `else`) a chain needs to be reported.
+const MIN_ARMS: usize = 3;
+
+/// The parsed chain. The fix builder builds the `match` from this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IfChain {
+    /// Dotted text of the subject: `status`, `self.kind` (canonical, no spaces).
+    pub subject: String,
+    /// The arms in source order; a final `else` arm has no patterns (it becomes `case _:`).
+    pub arms: Vec<Arm>,
+    /// Whether the chain can be rewritten without changing behaviour.
+    pub verdict: Verdict,
+}
+
+/// One `if`, `elif` or `else` of the chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Arm {
+    /// From the `if`/`elif`/`else` keyword to the end of its colon (colon included).
+    pub header: TextRange,
+    /// Source order; `x in (1, 2)` and `x == 1 or x == 2` give two each.
+    pub patterns: Vec<CasePattern>,
+    /// From the start of the first body statement to the end of the last.
+    pub body: TextRange,
+}
+
+/// A compared value, as the `case` pattern that would replace the comparison.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CasePattern {
+    /// The source of the compared value, sliced verbatim into the case: `200`, `-2.5`, `"a"`,
+    /// `Color.RED`, `None`.
+    pub range: TextRange,
+    pub kind: PatternKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatternKind {
+    /// A number, string or bytes literal: matched with `==`.
+    Literal,
+    /// A dotted name such as `Color.RED`: matched with `==`.
+    Value,
+    /// `None`, `True` or `False`: matched with `is`.
+    Singleton,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Fixable,
+    NoFix(NoFixReason),
+}
+
+/// Why a reported chain gets no fix. When several apply, the first in this order wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NoFixReason {
+    /// Source text of the repeated value (its second occurrence).
+    DuplicatePattern(String),
+    /// `x == None/True/False` (or flipped): `match` would compare with `is`.
+    EqualsSingleton,
+    /// None/True/False inside an `in` collection.
+    SingletonInMembership,
+    /// A comment between an if/elif/else keyword and its colon would be lost.
+    CommentInHeader,
+}
+
+/// What two patterns must share to be the same value. Cross-type equality (`1` / `1.0` / `True`)
+/// is deliberately not detected.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ValueKey {
+    Int { negative: bool, digits: String },
+    Float(String),
+    Complex(String),
+    Str(String),
+    Bytes(Vec<u8>),
+    Dotted(String),
+    Singleton(&'static str),
+}
+
+/// One supported comparison, normalised so the subject is not part of it.
+struct Comparison<'a> {
+    left: &'a Expr,
+    op: CmpOp,
+    right: &'a Expr,
+}
+
+/// What the patterns of a chain contain, gathered while they are parsed.
+#[derive(Default)]
+struct Findings {
+    patterns: Vec<(CasePattern, ValueKey)>,
+    equals_singleton: bool,
+    singleton_in_membership: bool,
+}
+
+/// Parses the chain headed by `stmt`. `None` means the chain is not reported.
+pub(crate) fn analyze(
+    stmt: &StmtIf,
+    source: &str,
+    comment_ranges: &CommentRanges,
+) -> Option<IfChain> {
+    if stmt.elif_else_clauses.len() + 1 < MIN_ARMS {
+        return None;
+    }
+    let conditions: Vec<&Expr> = std::iter::once(&*stmt.test)
+        .chain(
+            stmt.elif_else_clauses
+                .iter()
+                .filter_map(|clause| clause.test.as_ref()),
+        )
+        .collect();
+    let comparisons = conditions
+        .iter()
+        .map(|condition| comparisons_of(condition))
+        .collect::<Option<Vec<_>>>()?;
+
+    let first = comparisons.first()?.first()?;
+    let candidates = [dotted_text(first.left), dotted_text(first.right)];
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(subject) = candidate else { continue };
+        if candidates[..index].contains(candidate) {
+            continue;
+        }
+        if let Some(found) = parse_chain(&comparisons, subject, source) {
+            return build_chain(stmt, subject, found, source, comment_ranges);
+        }
+    }
+    None
+}
+
+/// Reports `stmt` when it is a chain [`analyze`] accepts. A chain is reported once, on its
+/// outermost `if`: `elif` clauses are not statements.
+pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
+    let Some(chain) = analyze(stmt, checker.source(), checker.comment_ranges()) else {
+        return;
+    };
+    let Some(first_arm) = chain.arms.first() else {
+        return;
+    };
+    let mut message = format!(
+        "Convert `if`/`elif` chain on `{}` to `match`",
+        chain.subject
+    );
+    if let Verdict::NoFix(NoFixReason::DuplicatePattern(value)) = &chain.verdict {
+        message.push_str(&format!("; `{value}` is compared more than once"));
+    }
+    checker.report(Diagnostic::rule(
+        Rule::IfChainToMatch.code(),
+        message,
+        first_arm.header,
+    ));
+}
+
+/// The `or`-separated comparisons of one condition, each with exactly one operator.
+fn comparisons_of(condition: &Expr) -> Option<Vec<Comparison<'_>>> {
+    let mut operands = Vec::new();
+    flatten_or(condition, &mut operands);
+    operands
+        .into_iter()
+        .map(|operand| match operand {
+            Expr::Compare(compare) => match (&*compare.ops, &*compare.operands) {
+                ([op], [left, right]) => Some(Comparison {
+                    left,
+                    op: *op,
+                    right,
+                }),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+fn flatten_or<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::BoolOp(bool_op) if bool_op.op == BoolOp::Or => {
+            for value in &bool_op.values {
+                flatten_or(value, out);
+            }
+        }
+        _ => out.push(expr),
+    }
+}
+
+/// Parses every comparison of every condition against `subject`, in source order.
+/// The result has one list of patterns per condition.
+fn parse_chain(
+    comparisons: &[Vec<Comparison<'_>>],
+    subject: &str,
+    source: &str,
+) -> Option<(Vec<usize>, Findings)> {
+    let mut findings = Findings::default();
+    let mut counts = Vec::new();
+    for condition in comparisons {
+        let before = findings.patterns.len();
+        for comparison in condition {
+            parse_comparison(comparison, subject, source, &mut findings)?;
+        }
+        counts.push(findings.patterns.len() - before);
+    }
+    Some((counts, findings))
+}
+
+fn is_subject(expr: &Expr, subject: &str) -> bool {
+    dotted_text(expr).is_some_and(|text| text == subject)
+}
+
+fn parse_comparison(
+    comparison: &Comparison<'_>,
+    subject: &str,
+    source: &str,
+    findings: &mut Findings,
+) -> Option<()> {
+    let (left, op, right) = (comparison.left, comparison.op, comparison.right);
+    match op {
+        CmpOp::Eq => {
+            let value = if is_subject(left, subject) {
+                right
+            } else if is_subject(right, subject) {
+                left
+            } else {
+                return None;
+            };
+            let (pattern, key) = value_pattern(value, source)?;
+            findings.equals_singleton |= pattern.kind == PatternKind::Singleton;
+            findings.patterns.push((pattern, key));
+        }
+        CmpOp::Is => {
+            let value = if is_subject(left, subject) {
+                right
+            } else if is_subject(right, subject) {
+                left
+            } else {
+                return None;
+            };
+            findings.patterns.push(singleton_pattern(value)?);
+        }
+        CmpOp::In => {
+            if !is_subject(left, subject) {
+                return None;
+            }
+            let elts = match right {
+                Expr::Tuple(tuple) => &tuple.elts,
+                Expr::List(list) => &list.elts,
+                Expr::Set(set) => &set.elts,
+                _ => return None,
+            };
+            if elts.is_empty() {
+                return None;
+            }
+            for element in elts {
+                let found = literal_pattern(element, source).or_else(|| {
+                    let singleton = singleton_pattern(element)?;
+                    findings.singleton_in_membership = true;
+                    Some(singleton)
+                })?;
+                findings.patterns.push(found);
+            }
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// The pattern of a value compared with `==`: a literal, a dotted name or a singleton.
+fn value_pattern(value: &Expr, source: &str) -> Option<(CasePattern, ValueKey)> {
+    if let Some(found) = literal_pattern(value, source) {
+        return Some(found);
+    }
+    if let Some(found) = singleton_pattern(value) {
+        return Some(found);
+    }
+    // A bare name is a capture pattern in `case`, so only a dotted name (2+ parts) is a value.
+    match (value, dotted_text(value)) {
+        (Expr::Attribute(_), Some(text)) => Some((
+            CasePattern {
+                range: value.range(),
+                kind: PatternKind::Value,
+            },
+            ValueKey::Dotted(text),
+        )),
+        _ => None,
+    }
+}
+
+fn singleton_pattern(value: &Expr) -> Option<(CasePattern, ValueKey)> {
+    let name = match value {
+        Expr::NoneLiteral(_) => "None",
+        Expr::BooleanLiteral(literal) if literal.value => "True",
+        Expr::BooleanLiteral(_) => "False",
+        _ => return None,
+    };
+    Some((
+        CasePattern {
+            range: value.range(),
+            kind: PatternKind::Singleton,
+        },
+        ValueKey::Singleton(name),
+    ))
+}
+
+/// A number (optionally negative), string or bytes literal. Not an f-string, not `+1`.
+fn literal_pattern(value: &Expr, source: &str) -> Option<(CasePattern, ValueKey)> {
+    let key = match value {
+        Expr::NumberLiteral(number) => number_key(&number.value, false, number.range, source),
+        Expr::UnaryOp(unary) if unary.op == UnaryOp::USub => {
+            let Expr::NumberLiteral(number) = &*unary.operand else {
+                return None;
+            };
+            // `-(2)` is not a pattern: only whitespace may separate the sign from the number.
+            let between = TextRange::new(unary.range.start() + TextSize::of('-'), number.start());
+            if !source[between].trim().is_empty() || number.end() != unary.range.end() {
+                return None;
+            }
+            number_key(&number.value, true, number.range, source)
+        }
+        Expr::StringLiteral(string) => ValueKey::Str(string.value.to_str().to_string()),
+        Expr::BytesLiteral(bytes) => ValueKey::Bytes(bytes.value.bytes().collect()),
+        _ => return None,
+    };
+    Some((
+        CasePattern {
+            range: value.range(),
+            kind: PatternKind::Literal,
+        },
+        key,
+    ))
+}
+
+fn number_key(number: &Number, negative: bool, range: TextRange, source: &str) -> ValueKey {
+    let sign = if negative { "-" } else { "" };
+    match number {
+        Number::Int(int) => {
+            let digits = int.to_string();
+            ValueKey::Int {
+                negative: negative && digits != "0",
+                digits,
+            }
+        }
+        Number::Float(_) => ValueKey::Float(format!("{sign}{}", &source[range])),
+        Number::Complex { .. } => ValueKey::Complex(format!("{sign}{}", &source[range])),
+    }
+}
+
+/// `a`, `a.b`, `a.b.c` as canonical text; `None` for anything else.
+fn dotted_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(name) => Some(name.id.to_string()),
+        Expr::Attribute(attribute) => {
+            let root = dotted_text(&attribute.value)?;
+            Some(format!("{root}.{}", attribute.attr))
+        }
+        _ => None,
+    }
+}
+
+/// Assembles the arms (headers and bodies) and decides the verdict.
+fn build_chain(
+    stmt: &StmtIf,
+    subject: &str,
+    (counts, findings): (Vec<usize>, Findings),
+    source: &str,
+    comment_ranges: &CommentRanges,
+) -> Option<IfChain> {
+    let (patterns, keys): (Vec<CasePattern>, Vec<ValueKey>) = findings.patterns.into_iter().unzip();
+    let mut remaining = patterns.into_iter();
+    let mut counts = counts.into_iter();
+
+    let first_arm = (stmt.range.start(), Some(&*stmt.test), &stmt.body[..]);
+    let later_arms = stmt
+        .elif_else_clauses
+        .iter()
+        .map(|clause| (clause.range.start(), clause.test.as_ref(), &clause.body[..]));
+
+    let mut arms = Vec::new();
+    let mut comment_in_header = false;
+    for (keyword_start, test, body) in std::iter::once(first_arm).chain(later_arms) {
+        let (header, colon_start) = header(keyword_start, test, source)?;
+        comment_in_header |= comment_ranges.intersects(TextRange::new(keyword_start, colon_start));
+        let patterns = match test {
+            Some(_) => remaining.by_ref().take(counts.next()?).collect(),
+            None => Vec::new(),
+        };
+        arms.push(Arm {
+            header,
+            patterns,
+            body: TextRange::new(body.first()?.start(), body.last()?.end()),
+        });
+    }
+
+    let mut seen = HashSet::new();
+    let duplicate = arms
+        .iter()
+        .flat_map(|arm| &arm.patterns)
+        .zip(&keys)
+        .find_map(|(pattern, key)| (!seen.insert(key)).then(|| source[pattern.range].to_string()));
+    let verdict = if let Some(value) = duplicate {
+        Verdict::NoFix(NoFixReason::DuplicatePattern(value))
+    } else if findings.equals_singleton {
+        Verdict::NoFix(NoFixReason::EqualsSingleton)
+    } else if findings.singleton_in_membership {
+        Verdict::NoFix(NoFixReason::SingletonInMembership)
+    } else if comment_in_header {
+        Verdict::NoFix(NoFixReason::CommentInHeader)
+    } else {
+        Verdict::Fixable
+    };
+    Some(IfChain {
+        subject: subject.to_string(),
+        arms,
+        verdict,
+    })
+}
+
+/// The header of an arm: its keyword to its colon (included), and the offset of the colon.
+/// The colon is found with the tokenizer, so a `:` in a string or a lambda never fools it.
+fn header(
+    keyword_start: TextSize,
+    test: Option<&Expr>,
+    source: &str,
+) -> Option<(TextRange, TextSize)> {
+    let search_from = match test {
+        Some(test) => test.end(),
+        None => keyword_start + TextSize::of("else"),
+    };
+    for token in SimpleTokenizer::starts_at(search_from, source).skip_trivia() {
+        match token.kind() {
+            SimpleTokenKind::RParen => {}
+            SimpleTokenKind::Colon => {
+                return Some((TextRange::new(keyword_start, token.end()), token.start()));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use insta::assert_snapshot;
+    use knar_diagnostics::{Diagnostic, DiagnosticKind};
+    use knar_python::ast::Stmt;
+    use knar_python::parser::parse_module;
+    use knar_python::trivia::CommentRanges;
+
+    use super::PatternKind::{Literal, Singleton, Value};
+    use super::{IfChain, NoFixReason, PatternKind, Verdict, analyze};
+    use crate::{LinterSettings, Rule, SourceMap, lint_source};
+
+    // Helpers
+
+    const FIXTURE: &str = include_str!("../../../../resources/test/fixtures/KNR001.py");
+
+    /// Analyzes the first statement of `source`, which must be an `if`.
+    fn analyze_source(source: &str) -> Option<IfChain> {
+        let parsed = parse_module(source).expect("the test source is valid Python");
+        let comment_ranges = CommentRanges::from(parsed.tokens());
+        let Some(Stmt::If(stmt_if)) = parsed.syntax().body.first() else {
+            panic!("the test source starts with an `if` statement");
+        };
+        analyze(stmt_if, source, &comment_ranges)
+    }
+
+    /// Analyzes the `if` that is the first statement of the body of the first `if` of `source`.
+    fn analyze_nested(source: &str) -> Option<IfChain> {
+        let parsed = parse_module(source).expect("the test source is valid Python");
+        let comment_ranges = CommentRanges::from(parsed.tokens());
+        let Some(Stmt::If(outer)) = parsed.syntax().body.first() else {
+            panic!("the test source starts with an `if` statement");
+        };
+        let Some(Stmt::If(inner)) = outer.body.first() else {
+            panic!("the first body statement is an `if` statement");
+        };
+        analyze(inner, source, &comment_ranges)
+    }
+
+    fn expect_chain(source: &str) -> IfChain {
+        analyze_source(source).unwrap_or_else(|| panic!("a chain is expected in:\n{source}"))
+    }
+
+    fn assert_not_reported(source: &str) {
+        assert_eq!(analyze_source(source), None, "not reported:\n{source}");
+    }
+
+    /// `if`/`elif` arms with the given conditions, each with a `pass` body.
+    fn chain(conditions: &[&str]) -> String {
+        let mut source = String::new();
+        for (index, condition) in conditions.iter().enumerate() {
+            let keyword = if index == 0 { "if" } else { "elif" };
+            source.push_str(&format!("{keyword} {condition}:\n    pass\n"));
+        }
+        source
+    }
+
+    fn with_else(mut source: String) -> String {
+        source.push_str("else:\n    pass\n");
+        source
+    }
+
+    /// A chain of three arms whose first condition is `first`.
+    fn with_filler(first: &str) -> String {
+        chain(&[first, "status == 7001", "status == 7002"])
+    }
+
+    /// The pattern texts and kinds of every arm.
+    fn arm_patterns<'a>(source: &'a str, chain: &IfChain) -> Vec<Vec<(&'a str, PatternKind)>> {
+        chain
+            .arms
+            .iter()
+            .map(|arm| {
+                arm.patterns
+                    .iter()
+                    .map(|pattern| (&source[pattern.range], pattern.kind))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn duplicate(text: &str) -> Verdict {
+        Verdict::NoFix(NoFixReason::DuplicatePattern(text.to_string()))
+    }
+
+    fn lint(source: &str) -> Vec<Diagnostic> {
+        lint_source(Path::new("a.py"), source, &LinterSettings::default())
+    }
+
+    fn rule_diagnostics(source: &str) -> Vec<Diagnostic> {
+        let diagnostics = lint(source);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.kind == DiagnosticKind::Rule(Rule::IfChainToMatch.code())),
+            "only KNR001 diagnostics are expected, got {diagnostics:?}"
+        );
+        diagnostics
+    }
+
+    const BASE_MESSAGE: &str = "Convert `if`/`elif` chain on `status` to `match`";
+
+    // Trigger shapes: the chain is reported and fixable
+
+    #[test]
+    fn equality_with_a_literal_is_a_literal_pattern() {
+        let values = [
+            "200",
+            "-2",
+            "-2.5",
+            "2.5",
+            "1e3",
+            "1j",
+            "2.5j",
+            "0x1F",
+            "1_000",
+            "\"a\"",
+            "'a'",
+            "b\"x\"",
+            "\"a\" \"b\"",
+            "'a' \"b\"",
+        ];
+        for value in values {
+            let source = with_filler(&format!("status == {value}"));
+            let found = expect_chain(&source);
+            assert_eq!(found.subject, "status", "{value}");
+            assert_eq!(found.verdict, Verdict::Fixable, "{value}");
+            assert_eq!(
+                arm_patterns(&source, &found),
+                vec![
+                    vec![(value, Literal)],
+                    vec![("7001", Literal)],
+                    vec![("7002", Literal)]
+                ],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn equality_with_a_dotted_name_is_a_value_pattern() {
+        for value in ["Color.RED", "mod.Color.RED"] {
+            let source = with_filler(&format!("status == {value}"));
+            let found = expect_chain(&source);
+            assert_eq!(found.verdict, Verdict::Fixable, "{value}");
+            assert_eq!(
+                arm_patterns(&source, &found)[0],
+                vec![(value, Value)],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn is_with_a_singleton_is_a_fixable_singleton_pattern() {
+        let source = chain(&["status is None", "status is True", "status is False"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("None", Singleton)],
+                vec![("True", Singleton)],
+                vec![("False", Singleton)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flipped_is_with_a_singleton_is_a_fixable_singleton_pattern() {
+        let source = chain(&["None is status", "True is status", "status is False"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("None", Singleton)],
+                vec![("True", Singleton)],
+                vec![("False", Singleton)]
+            ]
+        );
+    }
+
+    #[test]
+    fn membership_in_a_tuple_list_or_set_gives_one_pattern_per_item() {
+        let source = chain(&["status in (1, 2)", "status in [3, 4]", "status in {5, 6}"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("1", Literal), ("2", Literal)],
+                vec![("3", Literal), ("4", Literal)],
+                vec![("5", Literal), ("6", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn membership_in_a_one_item_collection_gives_one_pattern() {
+        let source = chain(&["status in (1,)", "status in [2]", "status in {3}"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("1", Literal)],
+                vec![("2", Literal)],
+                vec![("3", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn membership_items_can_be_any_literal_kind() {
+        let source = with_filler("status in (-1, 2.5, 1j, \"a\", b\"b\", \"c\" \"d\")");
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found)[0],
+            vec![
+                ("-1", Literal),
+                ("2.5", Literal),
+                ("1j", Literal),
+                ("\"a\"", Literal),
+                ("b\"b\"", Literal),
+                ("\"c\" \"d\"", Literal)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_or_of_comparisons_gives_one_pattern_per_comparison() {
+        let source = chain(&[
+            "status == 404 or status == 410",
+            "status == 1 or status == 2 or status == 3",
+            "status == 4",
+        ]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("404", Literal), ("410", Literal)],
+                vec![("1", Literal), ("2", Literal), ("3", Literal)],
+                vec![("4", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_or_is_flattened_in_source_order() {
+        let source = with_filler("(status == 1 or status == 2) or status == 3");
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found)[0],
+            vec![("1", Literal), ("2", Literal), ("3", Literal)]
+        );
+    }
+
+    #[test]
+    fn an_or_can_mix_equality_membership_and_is() {
+        let source = with_filler("status == 1 or status in (2, 3) or status is None");
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found)[0],
+            vec![
+                ("1", Literal),
+                ("2", Literal),
+                ("3", Literal),
+                ("None", Singleton)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_flipped_comparison_is_normalised() {
+        let source = chain(&["1 == status", "Color.RED == status", "-2.5 == status"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("1", Literal)],
+                vec![("Color.RED", Value)],
+                vec![("-2.5", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn flipped_and_unflipped_comparisons_mix_within_one_chain() {
+        let source = chain(&["status == 1", "2 == status", "3 == status or status == 4"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("1", Literal)],
+                vec![("2", Literal)],
+                vec![("3", Literal), ("4", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn an_attribute_chain_is_a_subject() {
+        let source = chain(&["obj.kind == 1", "obj.kind == 2", "obj.kind in (3, 4)"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "obj.kind");
+        assert_eq!(found.verdict, Verdict::Fixable);
+    }
+
+    #[test]
+    fn a_long_attribute_chain_is_a_subject() {
+        let source = chain(&["a.b.c == 1", "a.b.c == 2", "a.b.c == 3"]);
+        assert_eq!(expect_chain(&source).subject, "a.b.c");
+    }
+
+    #[test]
+    fn the_subject_is_the_canonical_dotted_text() {
+        let source = chain(&["obj . kind == 1", "obj.kind == 2", "obj .kind == 3"]);
+        assert_eq!(expect_chain(&source).subject, "obj.kind");
+    }
+
+    #[test]
+    fn the_left_operand_is_tried_first_as_the_subject() {
+        let source = chain(&["a.b == c.d", "a.b == c.e", "a.b == c.f"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "a.b");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("c.d", Value)],
+                vec![("c.e", Value)],
+                vec![("c.f", Value)]
+            ]
+        );
+    }
+
+    #[test]
+    fn the_subject_is_the_operand_present_in_every_comparison() {
+        let source = chain(&["a.b == c.d", "c.e == a.b", "a.b == c.f"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "a.b");
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("c.d", Value)],
+                vec![("c.e", Value)],
+                vec![("c.f", Value)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dotted_name_on_the_left_is_not_the_subject_when_the_name_is_on_the_right() {
+        let source = chain(&[
+            "Color.RED == status",
+            "Color.GREEN == status",
+            "status == 3",
+        ]);
+        let found = expect_chain(&source);
+        assert_eq!(found.subject, "status");
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![
+                vec![("Color.RED", Value)],
+                vec![("Color.GREEN", Value)],
+                vec![("3", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn exactly_three_arms_with_an_else_are_enough() {
+        let source = with_else(chain(&["status == 1", "status == 2"]));
+        let found = expect_chain(&source);
+        assert_eq!(found.arms.len(), 3);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        assert_eq!(
+            arm_patterns(&source, &found),
+            vec![vec![("1", Literal)], vec![("2", Literal)], vec![]]
+        );
+    }
+
+    #[test]
+    fn exactly_three_arms_without_an_else_are_enough() {
+        let source = chain(&["status == 1", "status == 2", "status == 3"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.arms.len(), 3);
+        assert_eq!(found.verdict, Verdict::Fixable);
+    }
+
+    #[test]
+    fn a_long_chain_keeps_every_arm_in_source_order() {
+        let conditions: Vec<String> = (1..=12).map(|n| format!("status == {n}")).collect();
+        let refs: Vec<&str> = conditions.iter().map(String::as_str).collect();
+        let source = with_else(chain(&refs));
+        let found = expect_chain(&source);
+        assert_eq!(found.arms.len(), 13);
+        let patterns = arm_patterns(&source, &found);
+        for (index, arm) in patterns.iter().take(12).enumerate() {
+            let expected = (index + 1).to_string();
+            assert_eq!(arm.len(), 1);
+            assert_eq!(arm[0].0, expected);
+        }
+        assert!(patterns[12].is_empty());
+    }
+
+    #[test]
+    fn only_the_else_arm_has_no_patterns() {
+        let source = with_else(chain(&["status == 1", "status in (2, 3)"]));
+        let found = expect_chain(&source);
+        let counts: Vec<usize> = found.arms.iter().map(|arm| arm.patterns.len()).collect();
+        assert_eq!(counts, vec![1, 2, 0]);
+    }
+
+    // Arm ranges
+
+    #[test]
+    fn the_header_of_an_arm_runs_from_its_keyword_to_its_colon() {
+        let source = "\
+if status == 200:
+    handle_ok()
+    handle_more()
+elif status == 404 or status == 410:
+    # a comment in a body
+    handle_missing()
+else:
+    fail(status)
+";
+        let found = expect_chain(source);
+        let headers: Vec<&str> = found.arms.iter().map(|arm| &source[arm.header]).collect();
+        assert_eq!(
+            headers,
+            vec![
+                "if status == 200:",
+                "elif status == 404 or status == 410:",
+                "else:"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_body_of_an_arm_runs_from_its_first_to_its_last_statement() {
+        let source = "\
+if status == 200:
+    handle_ok()
+    handle_more()
+elif status == 404 or status == 410:
+    # a comment before the first statement
+    handle_missing()  # a trailing comment
+else:
+    fail(status)
+";
+        let found = expect_chain(source);
+        let bodies: Vec<&str> = found.arms.iter().map(|arm| &source[arm.body]).collect();
+        assert_eq!(
+            bodies,
+            vec![
+                "handle_ok()\n    handle_more()",
+                "handle_missing()",
+                "fail(status)"
+            ]
+        );
+    }
+
+    #[test]
+    fn one_line_arms_have_a_header_and_a_body() {
+        let source = "\
+if status == 1: return \"one\"
+elif status == 2: return \"two\"
+else: return \"other\"
+";
+        let found = expect_chain(source);
+        let headers: Vec<&str> = found.arms.iter().map(|arm| &source[arm.header]).collect();
+        let bodies: Vec<&str> = found.arms.iter().map(|arm| &source[arm.body]).collect();
+        assert_eq!(
+            headers,
+            vec!["if status == 1:", "elif status == 2:", "else:"]
+        );
+        assert_eq!(
+            bodies,
+            vec!["return \"one\"", "return \"two\"", "return \"other\""]
+        );
+    }
+
+    #[test]
+    fn a_header_ends_at_its_colon_even_when_the_condition_holds_a_colon() {
+        let source = chain(&["status == \"a:b\"", "status == 2", "status == 3"]);
+        let found = expect_chain(&source);
+        assert_eq!(&source[found.arms[0].header], "if status == \"a:b\":");
+    }
+
+    #[test]
+    fn a_header_can_span_several_lines() {
+        let source = "\
+if (status == 1 or
+        status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 4:
+    pass
+";
+        let found = expect_chain(source);
+        assert_eq!(
+            &source[found.arms[0].header],
+            "if (status == 1 or\n        status == 2):"
+        );
+        assert_eq!(found.verdict, Verdict::Fixable);
+    }
+
+    #[test]
+    fn a_header_includes_whitespace_before_its_colon() {
+        let source = "\
+if status == 1 :
+    pass
+elif status == 2 :
+    pass
+else :
+    pass
+";
+        let found = expect_chain(source);
+        let headers: Vec<&str> = found.arms.iter().map(|arm| &source[arm.header]).collect();
+        assert_eq!(
+            headers,
+            vec!["if status == 1 :", "elif status == 2 :", "else :"]
+        );
+    }
+
+    #[test]
+    fn comments_after_a_colon_and_in_bodies_keep_the_chain_fixable() {
+        let source = "\
+if status == 1:  # one
+    # a comment in a body
+    pass
+elif status == 2:  # two
+    pass  # trailing
+else:  # anything else
+    pass
+";
+        let found = expect_chain(source);
+        assert_eq!(found.verdict, Verdict::Fixable);
+        let headers: Vec<&str> = found.arms.iter().map(|arm| &source[arm.header]).collect();
+        assert_eq!(
+            headers,
+            vec!["if status == 1:", "elif status == 2:", "else:"]
+        );
+    }
+
+    // Nested chains
+
+    #[test]
+    fn a_chain_nested_in_a_body_is_analyzed_on_its_own() {
+        let source = "\
+if status == 1:
+    if kind == \"a\":
+        pass
+    elif kind == \"b\":
+        pass
+    elif kind == \"c\":
+        pass
+elif status == 2:
+    pass
+elif status == 3:
+    pass
+";
+        let outer = expect_chain(source);
+        assert_eq!(outer.subject, "status");
+        assert_eq!(outer.arms.len(), 3);
+        assert!(source[outer.arms[0].body].starts_with("if kind == \"a\":"));
+        assert!(source[outer.arms[0].body].ends_with("pass"));
+
+        let inner = analyze_nested(source).expect("the nested chain is reported on its own");
+        assert_eq!(inner.subject, "kind");
+        assert_eq!(inner.arms.len(), 3);
+        assert_eq!(
+            arm_patterns(source, &inner),
+            vec![
+                vec![("\"a\"", Literal)],
+                vec![("\"b\"", Literal)],
+                vec![("\"c\"", Literal)]
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_chain_nested_in_a_reported_chain_does_not_stop_the_outer_one() {
+        let source = "\
+if status == 1:
+    if kind == \"a\":
+        pass
+    elif kind == \"b\":
+        pass
+elif status == 2:
+    pass
+elif status == 3:
+    pass
+";
+        assert!(analyze_source(source).is_some());
+        assert_eq!(analyze_nested(source), None);
+    }
+
+    // Bail-outs: not reported
+
+    #[test]
+    fn fewer_than_three_arms_are_not_reported() {
+        assert_not_reported("if status == 1:\n    pass\n");
+        assert_not_reported(&chain(&["status == 1", "status == 2"]));
+        assert_not_reported(&with_else(chain(&["status == 1"])));
+    }
+
+    #[test]
+    fn a_subject_that_is_not_a_name_or_an_attribute_chain_is_not_reported() {
+        let subjects = [
+            "get() == 1",
+            "get(status) == 1",
+            "status[0] == 1",
+            "get().kind == 1",
+            "status[0].kind == 1",
+            "status.kind() == 1",
+            "(status or other) == 1",
+            "status + 1 == 1",
+            "\"a\".upper() == 1",
+            "(value := status) == 1",
+            "1 == 1",
+            "1 == get()",
+        ];
+        for condition in subjects {
+            assert_not_reported(&chain(&[condition, condition, condition]));
+            assert_not_reported(&with_filler(condition));
+        }
+    }
+
+    #[test]
+    fn differing_subjects_are_not_reported() {
+        assert_not_reported(&chain(&["status == 1", "other == 2", "status == 3"]));
+        assert_not_reported(&chain(&["status == 1", "status == 2", "other == 3"]));
+        assert_not_reported(&chain(&["other == 1", "status == 2", "status == 3"]));
+        assert_not_reported(&chain(&["status == 1", "status.kind == 2", "status == 3"]));
+        assert_not_reported(&chain(&["a.b == 1", "a.c == 2", "a.b == 3"]));
+        assert_not_reported(&chain(&[
+            "status == 1 or other == 2",
+            "status == 3",
+            "status == 4",
+        ]));
+        assert_not_reported(&chain(&[
+            "status in (1, 2)",
+            "other in (3, 4)",
+            "status == 5",
+        ]));
+        assert_not_reported(&chain(&["status is None", "other is True", "status == 5"]));
+    }
+
+    #[test]
+    fn a_bare_name_value_is_not_reported() {
+        for bare in ["LIMIT", "limit_value", "_"] {
+            let bare_condition = format!("status == {bare}");
+            let bare_condition = bare_condition.as_str();
+            for conditions in [
+                [bare_condition, "status == 2", "status == 3"],
+                ["status == 1", bare_condition, "status == 3"],
+                ["status == 1", "status == 2", bare_condition],
+            ] {
+                assert_not_reported(&chain(&conditions));
+            }
+        }
+    }
+
+    #[test]
+    fn a_bare_name_value_in_a_flipped_comparison_is_not_reported() {
+        assert_not_reported(&chain(&["status == 1", "LIMIT == status", "status == 3"]));
+    }
+
+    #[test]
+    fn a_bare_name_value_inside_a_membership_or_an_or_is_not_reported() {
+        assert_not_reported(&chain(&[
+            "status in (1, LIMIT)",
+            "status == 2",
+            "status == 3",
+        ]));
+        assert_not_reported(&chain(&["status in [LIMIT]", "status == 2", "status == 3"]));
+        assert_not_reported(&chain(&[
+            "status == 1 or status == LIMIT",
+            "status == 2",
+            "status == 3",
+        ]));
+    }
+
+    #[test]
+    fn two_bare_names_are_not_reported() {
+        assert_not_reported(&chain(&[
+            "status == other",
+            "status == other",
+            "status == other",
+        ]));
+    }
+
+    #[test]
+    fn a_walrus_a_call_or_another_side_effect_is_not_reported() {
+        let conditions = [
+            "(value := status) == 1",
+            "status == (value := 2)",
+            "status == get()",
+            "status == 1 or get()",
+            "status == 1 or (value := get())",
+            "status == await_it()",
+            "status in (1, get())",
+        ];
+        for condition in conditions {
+            assert_not_reported(&chain(&["status == 1", condition, "status == 3"]));
+            assert_not_reported(&chain(&[condition, "status == 2", "status == 3"]));
+            assert_not_reported(&chain(&["status == 1", "status == 2", condition]));
+        }
+    }
+
+    #[test]
+    fn a_chain_mixing_supported_and_unsupported_conditions_is_not_reported() {
+        let conditions = [
+            "status != 2",
+            "status not in (2, 3)",
+            "status is not None",
+            "status < 2",
+            "status <= 2",
+            "status > 2",
+            "status >= 2",
+            "status == 2 and other == 3",
+            "status == 2 and status == 3",
+            "not status == 2",
+            "not status",
+            "status == 2 == other",
+            "status == 2 != 3",
+            "1 < status < 3",
+            "status",
+            "status == 2 or status != 3",
+            "status == 2 or status > 3",
+            "isinstance(status, int)",
+            "status is Color.RED",
+            "status is 1",
+            "status is other",
+            "status is ...",
+        ];
+        for condition in conditions {
+            for conditions in [
+                [condition, "status == 5", "status == 6"],
+                ["status == 1", condition, "status == 6"],
+                ["status == 1", "status == 5", condition],
+            ] {
+                assert_not_reported(&chain(&conditions));
+            }
+        }
+    }
+
+    #[test]
+    fn membership_over_something_other_than_a_literal_display_is_not_reported() {
+        let collections = [
+            "items",
+            "a.b",
+            "\"abc\"",
+            "b\"abc\"",
+            "f\"abc\"",
+            "()",
+            "[]",
+            "set()",
+            "range(3)",
+            "get()",
+            "(1)",
+            "{1: 2}",
+            "{1: 2, 3: 4}",
+            "(1, other)",
+            "(1, a.b)",
+            "((1, 2), 3)",
+            "[[1], 2]",
+            "{(1, 2)}",
+            "(*items, 1)",
+            "[*items]",
+            "(1, get())",
+            "(1, -other)",
+            "[x for x in items]",
+        ];
+        for collection in collections {
+            let condition = format!("status in {collection}");
+            let condition = condition.as_str();
+            assert_not_reported(&chain(&["status == 1", condition, "status == 3"]));
+            assert_not_reported(&chain(&[condition, "status == 2", "status == 3"]));
+        }
+    }
+
+    #[test]
+    fn a_subject_on_the_right_of_membership_is_not_reported() {
+        assert_not_reported(&chain(&["1 in status", "2 in status", "3 in status"]));
+        assert_not_reported(&chain(&["(1, 2) in status", "status == 2", "status == 3"]));
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_supported_literal_is_not_reported() {
+        let values = [
+            "+1",
+            "f\"a\"",
+            "(1, 2)",
+            "[1]",
+            "{1}",
+            "{1: 2}",
+            "...",
+            "-other",
+            "-\"a\"",
+            "1 + 2",
+            "~1",
+            "get()",
+            "other[0]",
+            "other.kind()",
+            "(lambda: 1)",
+            "(1 if other else 2)",
+            "(other or 1)",
+        ];
+        for value in values {
+            let condition = format!("status == {value}");
+            assert_not_reported(&chain(&["status == 1", condition.as_str(), "status == 3"]));
+            let flipped = format!("{value} == status");
+            assert_not_reported(&chain(&["status == 1", flipped.as_str(), "status == 3"]));
+        }
+    }
+
+    // Verdicts: reported with no fix
+
+    #[test]
+    fn equality_with_a_singleton_has_no_fix() {
+        for singleton in ["None", "True", "False"] {
+            for condition in [
+                format!("status == {singleton}"),
+                format!("{singleton} == status"),
+            ] {
+                let source = with_filler(&condition);
+                let found = expect_chain(&source);
+                assert_eq!(found.subject, "status", "{condition}");
+                assert_eq!(
+                    found.verdict,
+                    Verdict::NoFix(NoFixReason::EqualsSingleton),
+                    "{condition}"
+                );
+                assert_eq!(
+                    arm_patterns(&source, &found)[0],
+                    vec![(singleton, Singleton)],
+                    "{condition}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn equality_with_a_singleton_in_a_later_arm_or_an_or_has_no_fix() {
+        for conditions in [
+            ["status == 1", "status == 2", "status == None"],
+            [
+                "status == 1",
+                "status == 2 or status == True",
+                "status == 3",
+            ],
+            [
+                "status == 1",
+                "status in (2, 3)",
+                "status == 5 or status == False",
+            ],
+        ] {
+            let found = expect_chain(&chain(&conditions));
+            assert_eq!(
+                found.verdict,
+                Verdict::NoFix(NoFixReason::EqualsSingleton),
+                "{conditions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_singleton_in_a_membership_collection_has_no_fix() {
+        let collections = [
+            ("(1, None)", "None"),
+            ("[True, 2]", "True"),
+            ("{False}", "False"),
+            ("(None,)", "None"),
+        ];
+        for (collection, singleton) in collections {
+            let source = with_filler(&format!("status in {collection}"));
+            let found = expect_chain(&source);
+            assert_eq!(
+                found.verdict,
+                Verdict::NoFix(NoFixReason::SingletonInMembership),
+                "{collection}"
+            );
+            let first_arm = &arm_patterns(&source, &found)[0];
+            assert!(
+                first_arm.contains(&(singleton, Singleton)),
+                "{collection}: {first_arm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_comment_between_a_keyword_and_its_colon_has_no_fix() {
+        let comment_in_if = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 4:
+    pass
+";
+        let comment_in_elif = "\
+if status == 1:
+    pass
+elif (  # why two
+    status == 2
+):
+    pass
+else:
+    pass
+";
+        let comment_after_the_keyword = "\
+if (  # why one
+    status == 1
+):
+    pass
+elif status == 2:
+    pass
+elif status == 3:
+    pass
+";
+        for source in [comment_in_if, comment_in_elif, comment_after_the_keyword] {
+            let found = expect_chain(source);
+            assert_eq!(
+                found.verdict,
+                Verdict::NoFix(NoFixReason::CommentInHeader),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_value_has_no_fix_and_names_its_second_occurrence() {
+        let source = chain(&["status == 1", "status == 2", "status == 1"]);
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, duplicate("1"));
+        assert_eq!(arm_patterns(&source, &found).len(), 3);
+    }
+
+    #[test]
+    fn a_repeated_value_spelled_differently_is_named_as_written_the_second_time() {
+        let pairs = [
+            ("1", "0x1"),
+            ("16", "0x10"),
+            ("1000", "1_000"),
+            ("5", "0b101"),
+            ("-1", "-0x1"),
+            ("-1", "-1"),
+            ("\"a\"", "'a'"),
+            ("\"a\"", "u\"a\""),
+            ("\"a\"", "r\"a\""),
+            ("\"ab\"", "\"a\" \"b\""),
+            ("\"A\"", "\"\\x41\""),
+            ("b\"a\"", "b'a'"),
+            ("1.0", "1.0"),
+            ("1j", "1j"),
+            ("Color.RED", "Color.RED"),
+            ("mod.Color.RED", "mod.Color.RED"),
+        ];
+        for (first, second) in pairs {
+            let first_condition = format!("status == {first}");
+            let second_condition = format!("status == {second}");
+            let source = chain(&[
+                first_condition.as_str(),
+                "status == 7001",
+                second_condition.as_str(),
+            ]);
+            let found = expect_chain(&source);
+            assert_eq!(found.verdict, duplicate(second), "{first} then {second}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_singleton_has_no_fix() {
+        let source = chain(&["status is None", "status is None", "status is True"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("None"));
+    }
+
+    #[test]
+    fn a_value_repeated_inside_one_membership_has_no_fix() {
+        let source = with_filler("status in (1, 1)");
+        let found = expect_chain(&source);
+        assert_eq!(found.verdict, duplicate("1"));
+        assert_eq!(
+            arm_patterns(&source, &found)[0],
+            vec![("1", Literal), ("1", Literal)]
+        );
+    }
+
+    #[test]
+    fn a_value_repeated_inside_one_or_has_no_fix() {
+        let source = with_filler("status == 1 or status == 1");
+        assert_eq!(expect_chain(&source).verdict, duplicate("1"));
+    }
+
+    #[test]
+    fn a_value_repeated_between_a_membership_and_an_equality_has_no_fix() {
+        let source = chain(&["status in (1, 2)", "status == 3", "status == 2"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("2"));
+    }
+
+    #[test]
+    fn the_first_repeated_value_in_source_order_is_named() {
+        let source = chain(&["status == 1", "status == 2", "status == 2", "status == 1"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("2"));
+    }
+
+    #[test]
+    fn values_of_different_types_are_not_duplicates() {
+        let source = chain(&[
+            "status == 1",
+            "status == 1.0",
+            "status == \"1\"",
+            "status == b\"1\"",
+            "status == 1j",
+        ]);
+        assert_eq!(expect_chain(&source).verdict, Verdict::Fixable);
+        let source = chain(&["status == \"a\"", "status == b\"a\"", "status == 3"]);
+        assert_eq!(expect_chain(&source).verdict, Verdict::Fixable);
+    }
+
+    #[test]
+    fn values_that_differ_are_not_duplicates() {
+        let source = chain(&[
+            "status == 1",
+            "status == -1",
+            "status == 1.0",
+            "status == 1.00",
+            "status == \"a\"",
+            "status == \"A\"",
+            "status == Color.RED",
+            "status == Color.GREEN",
+            "status == mod.Color.RED",
+            "status is None",
+            "status is True",
+        ]);
+        assert_eq!(expect_chain(&source).verdict, Verdict::Fixable);
+    }
+
+    // Verdict precedence: the first reason in the enum order wins
+
+    #[test]
+    fn a_duplicate_wins_over_equality_with_a_singleton() {
+        let source = chain(&["status == None", "status == None", "status == 1"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("None"));
+        let source = chain(&["status is None", "status == None", "status == 1"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("None"));
+    }
+
+    #[test]
+    fn a_duplicate_wins_over_a_singleton_in_a_membership() {
+        let source = chain(&["status in (1, None)", "status == 1", "status == 2"]);
+        assert_eq!(expect_chain(&source).verdict, duplicate("1"));
+    }
+
+    #[test]
+    fn a_duplicate_wins_over_a_comment_in_a_header() {
+        let source = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 1:
+    pass
+";
+        assert_eq!(expect_chain(source).verdict, duplicate("1"));
+    }
+
+    #[test]
+    fn equality_with_a_singleton_wins_over_a_singleton_in_a_membership() {
+        let source = chain(&["status == None", "status in (1, True)", "status == 2"]);
+        assert_eq!(
+            expect_chain(&source).verdict,
+            Verdict::NoFix(NoFixReason::EqualsSingleton)
+        );
+        let source = chain(&["status in (1, True)", "status == 2", "status == None"]);
+        assert_eq!(
+            expect_chain(&source).verdict,
+            Verdict::NoFix(NoFixReason::EqualsSingleton)
+        );
+    }
+
+    #[test]
+    fn equality_with_a_singleton_wins_over_a_comment_in_a_header() {
+        let source = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == None:
+    pass
+elif status == 4:
+    pass
+";
+        assert_eq!(
+            expect_chain(source).verdict,
+            Verdict::NoFix(NoFixReason::EqualsSingleton)
+        );
+    }
+
+    #[test]
+    fn a_singleton_in_a_membership_wins_over_a_comment_in_a_header() {
+        let source = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status in (3, None):
+    pass
+elif status == 4:
+    pass
+";
+        assert_eq!(
+            expect_chain(source).verdict,
+            Verdict::NoFix(NoFixReason::SingletonInMembership)
+        );
+    }
+
+    #[test]
+    fn with_every_reason_present_the_duplicate_wins() {
+        let source = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == None:
+    pass
+elif status in (3, True):
+    pass
+elif status == 2:
+    pass
+";
+        assert_eq!(expect_chain(source).verdict, duplicate("2"));
+    }
+
+    // Diagnostics through lint_source
+
+    #[test]
+    fn a_chain_is_reported_with_the_base_message() {
+        let source = chain(&["status == 200", "status == 404", "status == 500"]);
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+        let diagnostic = &diagnostics[0];
+        assert_eq!(
+            diagnostic.kind,
+            DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+        );
+        assert_eq!(diagnostic.message, BASE_MESSAGE);
+        assert_eq!(diagnostic.fix, None);
+    }
+
+    #[test]
+    fn the_message_names_an_attribute_subject() {
+        let source = chain(&["self.kind == 1", "self.kind == 2", "self.kind == 3"]);
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            diagnostics[0].message,
+            "Convert `if`/`elif` chain on `self.kind` to `match`"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_is_reported_with_the_duplicate_message() {
+        let source = chain(&["status == 200", "status == 404", "status == 0xC8"]);
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].message,
+            "Convert `if`/`elif` chain on `status` to `match`; `0xC8` is compared more than once"
+        );
+        assert_eq!(diagnostics[0].fix, None);
+    }
+
+    #[test]
+    fn the_other_no_fix_verdicts_use_the_base_message_and_carry_no_fix() {
+        let comment_in_header = "\
+if (status == 1  # one
+        or status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 4:
+    pass
+";
+        let sources = [
+            chain(&["status == None", "status == 2", "status == 3"]),
+            chain(&["status in (1, None)", "status == 2", "status == 3"]),
+            comment_in_header.to_string(),
+        ];
+        for source in sources {
+            let diagnostics = rule_diagnostics(&source);
+            assert_eq!(diagnostics.len(), 1, "{source}: {diagnostics:?}");
+            assert_eq!(diagnostics[0].message, BASE_MESSAGE, "{source}");
+            assert_eq!(diagnostics[0].fix, None, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_diagnostic_covers_the_if_through_its_first_colon() {
+        let source = chain(&["status == 200", "status == 404", "status == 500"]);
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(&source[diagnostics[0].range], "if status == 200:");
+        let map = SourceMap::new(&source);
+        let start = map.location(diagnostics[0].range.start());
+        let end = map.location(diagnostics[0].range.end());
+        assert_eq!((start.row, start.column), (1, 1));
+        assert_eq!((end.row, end.column), (1, 18));
+    }
+
+    #[test]
+    fn the_diagnostic_range_of_an_indented_chain_starts_at_its_if() {
+        let source = "\
+def f(status):
+    if status == 1:
+        return 1
+    elif status == 2:
+        return 2
+    elif status == 3:
+        return 3
+";
+        let diagnostics = rule_diagnostics(source);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(&source[diagnostics[0].range], "if status == 1:");
+        let map = SourceMap::new(source);
+        let start = map.location(diagnostics[0].range.start());
+        assert_eq!((start.row, start.column), (2, 5));
+    }
+
+    #[test]
+    fn the_diagnostic_range_of_a_multi_line_header_ends_at_the_colon() {
+        let source = "\
+if (status == 1 or
+        status == 2):
+    pass
+elif status == 3:
+    pass
+elif status == 4:
+    pass
+";
+        let diagnostics = rule_diagnostics(source);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(
+            &source[diagnostics[0].range],
+            "if (status == 1 or\n        status == 2):"
+        );
+    }
+
+    #[test]
+    fn the_diagnostic_range_ends_at_the_colon_not_at_a_colon_inside_a_string() {
+        let source = chain(&["status == \"a:b\"", "status == 2", "status == 3"]);
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(&source[diagnostics[0].range], "if status == \"a:b\":");
+    }
+
+    #[test]
+    fn a_long_chain_is_reported_once_on_its_if() {
+        let conditions: Vec<String> = (1..=12).map(|n| format!("status == {n}")).collect();
+        let refs: Vec<&str> = conditions.iter().map(String::as_str).collect();
+        let source = with_else(chain(&refs));
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+        let map = SourceMap::new(&source);
+        assert_eq!(map.location(diagnostics[0].range.start()).row, 1);
+    }
+
+    #[test]
+    fn a_chain_nested_in_a_chain_is_reported_on_both() {
+        let source = "\
+if status == 1:
+    if kind == \"a\":
+        pass
+    elif kind == \"b\":
+        pass
+    elif kind == \"c\":
+        pass
+elif status == 2:
+    pass
+elif status == 3:
+    pass
+";
+        let diagnostics = rule_diagnostics(source);
+        assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
+        let map = SourceMap::new(source);
+        let rows: Vec<usize> = diagnostics
+            .iter()
+            .map(|d| map.location(d.range.start()).row)
+            .collect();
+        assert_eq!(rows, vec![1, 2]);
+        assert_eq!(diagnostics[0].message, BASE_MESSAGE);
+        assert_eq!(
+            diagnostics[1].message,
+            "Convert `if`/`elif` chain on `kind` to `match`"
+        );
+    }
+
+    #[test]
+    fn a_chain_in_the_else_branch_is_reported_on_both() {
+        let source = "\
+if status == 1:
+    pass
+elif status == 2:
+    pass
+else:
+    if status == 3:
+        pass
+    elif status == 4:
+        pass
+    elif status == 5:
+        pass
+";
+        let diagnostics = rule_diagnostics(source);
+        assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
+    }
+
+    #[test]
+    fn two_separate_chains_are_each_reported_once_in_order() {
+        let source = format!(
+            "{}x = 1\n{}",
+            chain(&["status == 1", "status == 2", "status == 3"]),
+            chain(&["kind == 1", "kind == 2", "kind == 3"])
+        );
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
+        let starts: Vec<_> = diagnostics.iter().map(|d| d.range.start()).collect();
+        assert!(starts[0] < starts[1]);
+    }
+
+    #[test]
+    fn a_chain_that_is_not_reported_gives_no_diagnostic() {
+        let source = chain(&["status == 1", "status == LIMIT", "status == 3"]);
+        assert!(lint(&source).is_empty());
+        let source = chain(&["status == 1", "status == 2"]);
+        assert!(lint(&source).is_empty());
+    }
+
+    // The fixture
+
+    fn render(source: &str, diagnostics: &[Diagnostic]) -> String {
+        let map = SourceMap::new(source);
+        diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let start = map.location(diagnostic.range.start());
+                let end = map.location(diagnostic.range.end());
+                let code = diagnostic
+                    .kind
+                    .code()
+                    .expect("the fixture has no syntax errors");
+                format!(
+                    "{}:{}-{}:{} {} {}\n",
+                    start.row, start.column, end.row, end.column, code, diagnostic.message
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fixture_diagnostics_match_the_snapshot() {
+        let diagnostics = lint(FIXTURE);
+        assert_snapshot!(render(FIXTURE, &diagnostics));
+    }
+
+    #[test]
+    fn the_fixture_has_no_syntax_errors_and_only_knr001_diagnostics() {
+        let diagnostics = lint(FIXTURE);
+        assert!(!diagnostics.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.kind == DiagnosticKind::Rule(Rule::IfChainToMatch.code())),
+            "got {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn the_fixture_reports_exactly_the_chains_marked_expect() {
+        let expected: BTreeSet<usize> = FIXTURE
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == "# expect: KNR001")
+            .map(|(index, _)| index + 2)
+            .collect();
+        assert!(!expected.is_empty());
+        let map = SourceMap::new(FIXTURE);
+        let diagnostics = lint(FIXTURE);
+        let reported: BTreeSet<usize> = diagnostics
+            .iter()
+            .map(|d| map.location(d.range.start()).row)
+            .collect();
+        assert_eq!(
+            reported.len(),
+            diagnostics.len(),
+            "a chain is reported once"
+        );
+        assert_eq!(reported, expected);
+    }
+
+    #[test]
+    fn every_fixture_marker_sits_directly_above_an_if() {
+        let lines: Vec<&str> = FIXTURE.lines().collect();
+        let mut markers = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            if line == "# expect: KNR001" || line.starts_with("# ok:") {
+                markers += 1;
+                let next = lines.get(index + 1).map(|next| next.trim());
+                assert!(
+                    next.is_some_and(|next| next.starts_with("if ")),
+                    "line {}: the marker is not directly above an `if`",
+                    index + 1
+                );
+            }
+        }
+        assert!(markers > 0);
+    }
+
+    #[test]
+    fn the_fixture_has_expected_and_unreported_cases() {
+        let expect = FIXTURE
+            .lines()
+            .filter(|line| line.trim() == "# expect: KNR001")
+            .count();
+        let ok = FIXTURE
+            .lines()
+            .filter(|line| line.trim().starts_with("# ok:"))
+            .count();
+        assert!(expect >= 30, "{expect} reported cases");
+        assert!(ok >= 30, "{ok} unreported cases");
+    }
+
+    #[test]
+    fn the_fixture_holds_the_guide_example_verbatim_once() {
+        let example = "\
+    if status == 200:
+        handle_ok()
+    elif status == 404 or status == 410:
+        handle_missing()
+    elif status in (500, 502, 503):
+        retry()
+    else:
+        fail(status)
+";
+        assert_eq!(FIXTURE.matches(example).count(), 1);
+    }
+
+    #[test]
+    fn the_fixture_has_a_duplicate_case_and_no_diagnostic_carries_a_fix_in_phase_1() {
+        let map = SourceMap::new(FIXTURE);
+        let diagnostics = lint(FIXTURE);
+        let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(messages.contains(&BASE_MESSAGE));
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.ends_with("is compared more than once")),
+            "the fixture holds a duplicate case"
+        );
+        for diagnostic in &diagnostics {
+            assert_eq!(
+                diagnostic.fix,
+                None,
+                "row {}",
+                map.location(diagnostic.range.start()).row
+            );
+        }
+    }
+}

@@ -5,7 +5,7 @@ use std::fmt;
 pub use knar_python::text_size::{TextRange, TextSize};
 
 /// How far a fix can be trusted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Applicability {
     Safe,
     Unsafe,
@@ -48,6 +48,7 @@ pub struct OverlappingEdits;
 pub struct Fix {
     edits: Vec<Edit>,
     applicability: Applicability,
+    message: Option<String>,
 }
 
 impl Fix {
@@ -68,7 +69,22 @@ impl Fix {
         Ok(Fix {
             edits,
             applicability,
+            message: None,
         })
+    }
+
+    /// Sets the fix's title, shown as the json `fix.message`.
+    #[must_use]
+    pub fn with_message(self, message: impl Into<String>) -> Self {
+        Self {
+            message: Some(message.into()),
+            ..self
+        }
+    }
+
+    /// The fix's title; `None` unless [`Fix::with_message`] was called.
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
     }
 
     /// The edits, sorted by range start.
@@ -388,5 +404,56 @@ mod tests {
         assert_eq!(diagnostic.kind, DiagnosticKind::Rule(code));
         assert_eq!(diagnostic.message, "use match");
         assert_eq!(diagnostic.range, range(0, 20));
+    }
+
+    // Fix message
+
+    fn sample_fix() -> Fix {
+        Fix::new(
+            vec![Edit::deletion(range(0, 2)), Edit::insertion("x", at(5))],
+            Applicability::Unsafe,
+        )
+        .expect("disjoint edits are accepted")
+    }
+
+    #[test]
+    fn a_new_fix_has_no_message() {
+        assert_eq!(sample_fix().message(), None);
+    }
+
+    #[test]
+    fn with_message_sets_the_message() {
+        let fix = sample_fix().with_message("Convert to `match`");
+        assert_eq!(fix.message(), Some("Convert to `match`"));
+    }
+
+    #[test]
+    fn with_message_accepts_an_owned_string() {
+        let fix = sample_fix().with_message(String::from("owned title"));
+        assert_eq!(fix.message(), Some("owned title"));
+    }
+
+    #[test]
+    fn with_message_keeps_edits_and_applicability() {
+        let plain = sample_fix();
+        let titled = plain.clone().with_message("Convert to `match`");
+        assert_eq!(titled.edits(), plain.edits());
+        assert_eq!(titled.applicability(), plain.applicability());
+    }
+
+    #[test]
+    fn fixes_differing_only_by_message_are_not_equal() {
+        let plain = sample_fix();
+        let titled = sample_fix().with_message("Convert to `match`");
+        let other = sample_fix().with_message("Something else");
+        assert_ne!(plain, titled);
+        assert_ne!(titled, other);
+    }
+
+    #[test]
+    fn fixes_with_the_same_message_are_equal() {
+        let first = sample_fix().with_message("Convert to `match`");
+        let second = sample_fix().with_message("Convert to `match`");
+        assert_eq!(first, second);
     }
 }

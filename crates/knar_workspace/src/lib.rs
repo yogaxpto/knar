@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 
+mod config;
+
+pub use config::{ConfigError, InvalidRequiresPython, parse_requires_python, requires_python};
+
 /// Why file discovery failed.
 #[derive(Debug, thiserror::Error)]
 pub enum DiscoveryError {

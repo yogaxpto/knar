@@ -11,5 +11,8 @@ repository.workspace = true
 knar_diagnostics = { path = "../knar_diagnostics" }
 knar_python = { path = "../knar_python" }
 
+[dev-dependencies]
+insta = { workspace = true }
+
 [lints]
 workspace = true

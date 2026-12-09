@@ -1,9 +1,22 @@
 //! The rule registry: one `define_rules!` line per rule.
 
+use knar_python::ast::PythonVersion;
+
+/// Whether a rule's diagnostics carry a fix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FixAvailability {
+    /// The rule never offers a fix.
+    None,
+    /// The rule offers a fix for some of its diagnostics.
+    Sometimes,
+    /// Every diagnostic of the rule carries a fix.
+    Always,
+}
+
 /// Generates the `Rule` enum and its metadata accessors from one entry per rule:
-/// `(Variant, "KNR001", "rule-name", "summary text"),`.
+/// `(Variant, "KNR001", "rule-name", "summary text", FixAvailability::X, PythonVersion::PYxy),`.
 macro_rules! define_rules {
-    ($(($variant:ident, $code:literal, $name:literal, $summary:literal)),* $(,)?) => {
+    ($(($variant:ident, $code:literal, $name:literal, $summary:literal, $fix:expr, $min_version:expr)),* $(,)?) => {
         /// A lint rule.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
         pub enum Rule {
@@ -44,33 +57,88 @@ macro_rules! define_rules {
                     $(Rule::$variant => $summary,)*
                 }
             }
+
+            /// Whether the rule's diagnostics carry a fix.
+            pub fn fix_availability(self) -> $crate::registry::FixAvailability {
+                match self {
+                    $(Rule::$variant => $fix,)*
+                }
+            }
+
+            /// The lowest target Python version the rule runs on.
+            pub fn min_python_version(self) -> knar_python::ast::PythonVersion {
+                match self {
+                    $(Rule::$variant => $min_version,)*
+                }
+            }
         }
     };
 }
 
-define_rules! {}
+define_rules! {
+    (
+        IfChainToMatch,
+        "KNR001",
+        "if-chain-to-match",
+        "`if`/`elif` chain comparing one subject against literals can be a `match` statement",
+        FixAvailability::Sometimes,
+        PythonVersion::PY310
+    ),
+}
 
 #[cfg(test)]
 mod tests {
-    use super::Rule;
+    use knar_python::ast::PythonVersion;
+
+    use super::{FixAvailability, Rule};
 
     #[test]
-    fn no_rules_are_registered_in_m1() {
-        assert!(Rule::all().is_empty());
+    fn the_registry_holds_exactly_if_chain_to_match() {
+        assert_eq!(Rule::all(), &[Rule::IfChainToMatch]);
     }
 
     #[test]
-    fn from_code_is_none_for_every_input_in_m1() {
-        assert_eq!(Rule::from_code("KNR001"), None);
+    fn from_code_finds_knr001_by_its_exact_code() {
+        assert_eq!(Rule::from_code("KNR001"), Some(Rule::IfChainToMatch));
+    }
+
+    #[test]
+    fn from_code_is_none_for_other_inputs() {
+        assert_eq!(Rule::from_code("knr001"), None);
         assert_eq!(Rule::from_code(""), None);
+        assert_eq!(Rule::from_code("KNR002"), None);
         assert_eq!(Rule::from_code("E501"), None);
+    }
+
+    #[test]
+    fn if_chain_to_match_metadata() {
+        let rule = Rule::IfChainToMatch;
+        assert_eq!(rule.code().as_str(), "KNR001");
+        assert_eq!(rule.name(), "if-chain-to-match");
+        assert_eq!(
+            rule.summary(),
+            "`if`/`elif` chain comparing one subject against literals can be a `match` statement"
+        );
+        assert_eq!(rule.fix_availability(), FixAvailability::Sometimes);
+        assert_eq!(rule.min_python_version(), PythonVersion::PY310);
+    }
+
+    #[test]
+    fn every_registered_rule_round_trips_through_its_code() {
+        for &rule in Rule::all() {
+            assert_eq!(Rule::from_code(rule.code().as_str()), Some(rule));
+        }
     }
 }
 
 #[cfg(test)]
 mod one_rule {
+    use knar_python::ast::PythonVersion;
+
+    use super::FixAvailability;
+
     define_rules! {
-        (Alpha, "KNR001", "alpha-rule", "Alpha summary."),
+        (Alpha, "KNR001", "alpha-rule", "Alpha summary.", FixAvailability::None, PythonVersion::PY37),
     }
 
     #[test]
@@ -92,14 +160,20 @@ mod one_rule {
         assert_eq!(Rule::Alpha.code().to_string(), "KNR001");
         assert_eq!(Rule::Alpha.name(), "alpha-rule");
         assert_eq!(Rule::Alpha.summary(), "Alpha summary.");
+        assert_eq!(Rule::Alpha.fix_availability(), FixAvailability::None);
+        assert_eq!(Rule::Alpha.min_python_version(), PythonVersion::PY37);
     }
 }
 
 #[cfg(test)]
 mod two_rules {
+    use knar_python::ast::PythonVersion;
+
+    use super::FixAvailability;
+
     define_rules! {
-        (Alpha, "KNR001", "alpha-rule", "Alpha summary."),
-        (Beta, "KNR002", "beta-rule", "Beta summary."),
+        (Alpha, "KNR001", "alpha-rule", "Alpha summary.", FixAvailability::Always, PythonVersion::PY39),
+        (Beta, "KNR002", "beta-rule", "Beta summary.", FixAvailability::Sometimes, PythonVersion::PY312),
     }
 
     #[test]
@@ -114,5 +188,13 @@ mod two_rules {
         assert_eq!(Rule::Beta.name(), "beta-rule");
         assert_eq!(Rule::Beta.summary(), "Beta summary.");
         assert_eq!(Rule::Alpha.name(), "alpha-rule");
+    }
+
+    #[test]
+    fn each_rule_keeps_its_own_fix_availability_and_minimum_version() {
+        assert_eq!(Rule::Alpha.fix_availability(), FixAvailability::Always);
+        assert_eq!(Rule::Alpha.min_python_version(), PythonVersion::PY39);
+        assert_eq!(Rule::Beta.fix_availability(), FixAvailability::Sometimes);
+        assert_eq!(Rule::Beta.min_python_version(), PythonVersion::PY312);
     }
 }

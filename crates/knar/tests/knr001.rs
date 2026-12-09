@@ -1,0 +1,484 @@
+//! `knar check` and KNR001: the text and json report, the target version flag and the
+//! `requires-python` fallback, and the config errors.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::{Value, json};
+
+const MESSAGE: &str = "Convert `if`/`elif` chain on `status` to `match`";
+
+/// Three arms (`if`, `elif`, `elif`) comparing `status`, at the top level.
+const CHAIN: &str = "\
+if status == 200:
+    pass
+elif status == 404:
+    pass
+elif status == 500:
+    pass
+";
+
+/// Three arms (`if`, `elif`, `else`), inside a function.
+const INDENTED_CHAIN: &str = "\
+def handle(status):
+    if status == 200:
+        return 1
+    elif status == 404:
+        return 2
+    else:
+        return 3
+";
+
+/// Two arms: too short to report.
+const TWO_ARMS: &str = "\
+if status == 200:
+    pass
+elif status == 404:
+    pass
+";
+
+/// `1` is compared twice.
+const DUPLICATE_CHAIN: &str = "\
+if status == 1:
+    pass
+elif status == 2:
+    pass
+elif status == 1:
+    pass
+";
+
+/// Runs `knar check <args>` with `dir` as the working directory.
+fn check_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_knar"))
+        .arg("check")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("the knar binary runs")
+}
+
+fn write(dir: &Path, relative: &str, content: &str) {
+    let path = dir.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("the parent directory is created");
+    }
+    fs::write(path, content).expect("the file is written");
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn exit_code(output: &Output) -> Option<i32> {
+    output.status.code()
+}
+
+fn json_array(output: &Output) -> Vec<Value> {
+    let value: Value = serde_json::from_slice(&output.stdout).expect("stdout is valid JSON");
+    match value {
+        Value::Array(items) => items,
+        other => panic!("expected a JSON array, got {other}"),
+    }
+}
+
+fn pyproject(requires_python: &str) -> String {
+    format!("[project]\nname = \"demo\"\nrequires-python = \"{requires_python}\"\n")
+}
+
+/// Asserts the run reported exactly one KNR001 finding at `location` and exited 1.
+fn assert_reported(output: &Output, location: &str) {
+    assert_eq!(
+        stdout(output),
+        format!("{location}: KNR001 {MESSAGE}\nFound 1 error.\n"),
+        "stderr: {}",
+        stderr(output)
+    );
+    assert_eq!(exit_code(output), Some(1));
+}
+
+fn assert_clean(output: &Output) {
+    assert_eq!(
+        stdout(output),
+        "All checks passed!\n",
+        "stderr: {}",
+        stderr(output)
+    );
+    assert_eq!(exit_code(output), Some(0));
+}
+
+// Text and json
+
+#[test]
+fn text_reports_a_chain_at_the_top_level() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn text_reports_an_indented_chain_at_its_if_keyword() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", INDENTED_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_reported(&output, "a.py:2:5");
+}
+
+#[test]
+fn text_has_no_fix_marker_in_phase_1() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_reported(&output, "a.py:1:1");
+    assert!(
+        !stdout(&output).contains("[*]"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn json_reports_the_code_message_range_and_a_null_fix() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--output-format", "json"]);
+
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    // The range is `if status == 200:`: 17 characters, the end just after the colon.
+    assert_eq!(
+        items[0],
+        json!({
+            "code": "KNR001",
+            "message": MESSAGE,
+            "filename": "a.py",
+            "location": {"row": 1, "column": 1},
+            "end_location": {"row": 1, "column": 18},
+            "fix": null,
+        })
+    );
+}
+
+#[test]
+fn json_range_of_an_indented_chain_ends_after_the_first_colon() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", INDENTED_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--output-format", "json"]);
+
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+    let items = json_array(&output);
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0]["code"], "KNR001");
+    assert_eq!(items[0]["location"], json!({"row": 2, "column": 5}));
+    assert_eq!(items[0]["end_location"], json!({"row": 2, "column": 22}));
+    assert_eq!(items[0]["fix"], Value::Null);
+}
+
+#[test]
+fn a_two_arm_chain_is_not_reported() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", TWO_ARMS);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn a_duplicate_literal_chain_prints_the_duplicate_message() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", DUPLICATE_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(
+        stdout(&output),
+        "a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`; \
+         `1` is compared more than once\nFound 1 error.\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(1));
+}
+
+// Target version flag
+
+#[test]
+fn target_version_py39_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn target_version_py37_is_accepted_and_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py37"]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn target_version_py310_reports() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py310"]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn target_version_py314_reports() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py314"]);
+
+    assert_reported(&output, "a.py:1:1");
+}
+
+#[test]
+fn target_version_below_the_supported_range_is_a_usage_error() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py27"]);
+
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(stdout(&output), "");
+    assert!(
+        stderr(&output).contains("py27"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn target_version_above_the_supported_range_is_a_usage_error() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py315"]);
+
+    assert_eq!(exit_code(&output), Some(2));
+    assert_eq!(stdout(&output), "");
+    assert!(
+        stderr(&output).contains("py315"),
+        "stderr: {}",
+        stderr(&output)
+    );
+}
+
+// requires-python fallback
+
+#[test]
+fn no_pyproject_uses_the_default_target_version() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn requires_python_below_310_in_a_parent_directory_does_not_report() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_clean(&output);
+}
+
+#[test]
+fn requires_python_with_a_space_after_the_operator_reports_from_312() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">= 3.12"));
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn a_nearer_pyproject_beats_a_parent_one() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "sub/pyproject.toml", &pyproject(">=3.11"));
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn a_nearer_pyproject_without_requires_python_ends_the_search_and_uses_the_default() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(
+        tmp.path(),
+        "sub/pyproject.toml",
+        "[project]\nname = \"demo\"\n",
+    );
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn each_directory_uses_its_own_requires_python() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "old/pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "old/a.py", CHAIN);
+    write(tmp.path(), "new/pyproject.toml", &pyproject(">=3.12"));
+    write(tmp.path(), "new/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_reported(&output, "new/a.py:1:1");
+}
+
+#[test]
+fn the_flag_overrides_the_pyproject() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.9"));
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &[".", "--target-version", "py311"]);
+
+    assert_reported(&output, "sub/a.py:1:1");
+}
+
+#[test]
+fn the_flag_below_310_overrides_a_newer_pyproject() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", &pyproject(">=3.12"));
+    write(tmp.path(), "sub/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &[".", "--target-version", "py39"]);
+
+    assert_clean(&output);
+}
+
+// Config errors
+
+#[test]
+fn an_invalid_toml_pyproject_is_an_error_naming_the_file() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "bad/pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "bad/a.py", CHAIN);
+    write(tmp.path(), "good/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_eq!(exit_code(&output), Some(2), "stdout: {}", stdout(&output));
+    let err = stderr(&output);
+    let line = err
+        .lines()
+        .find(|line| line.contains("pyproject.toml"))
+        .unwrap_or_else(|| panic!("no stderr line names the pyproject: {err}"));
+    assert!(line.starts_with("error: "), "line: {line}");
+    assert!(line.contains("bad/pyproject.toml"), "line: {line}");
+}
+
+#[test]
+fn an_invalid_requires_python_is_an_error_naming_the_file() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "bad/pyproject.toml", &pyproject("3.10"));
+    write(tmp.path(), "bad/a.py", CHAIN);
+    write(tmp.path(), "good/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    assert_eq!(exit_code(&output), Some(2), "stdout: {}", stdout(&output));
+    let err = stderr(&output);
+    let line = err
+        .lines()
+        .find(|line| line.contains("pyproject.toml"))
+        .unwrap_or_else(|| panic!("no stderr line names the pyproject: {err}"));
+    assert!(line.starts_with("error: "), "line: {line}");
+    assert!(line.contains("bad/pyproject.toml"), "line: {line}");
+    assert!(line.contains("3.10"), "line: {line}");
+}
+
+#[test]
+fn a_config_error_skips_that_directory_but_lints_a_sibling() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "bad/pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "bad/a.py", CHAIN);
+    write(tmp.path(), "good/a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["."]);
+
+    let out = stdout(&output);
+    assert!(
+        out.contains(&format!("good/a.py:1:1: KNR001 {MESSAGE}\n")),
+        "stdout: {out}"
+    );
+    assert!(!out.contains("bad/a.py"), "stdout: {out}");
+    assert_eq!(exit_code(&output), Some(2));
+}
+
+#[test]
+fn a_config_error_on_an_explicit_file_prints_no_finding_and_exits_2() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py"]);
+
+    assert_eq!(exit_code(&output), Some(2));
+    assert!(
+        stderr(&output).starts_with("error: "),
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert!(
+        !stdout(&output).contains("KNR001"),
+        "stdout: {}",
+        stdout(&output)
+    );
+    assert!(
+        !stdout(&output).contains("All checks passed!"),
+        "stdout: {}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn the_flag_means_no_pyproject_is_read_at_all() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py310"]);
+
+    assert_reported(&output, "a.py:1:1");
+    assert_eq!(stderr(&output), "");
+}

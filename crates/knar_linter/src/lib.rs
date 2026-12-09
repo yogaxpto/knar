@@ -6,16 +6,22 @@ use knar_diagnostics::{Diagnostic, Location, TextSize};
 use knar_python::ast::PySourceType;
 use knar_python::parser::parse_unchecked_source;
 use knar_python::source_file::LineIndex;
+use knar_python::trivia::CommentRanges;
 
 mod checker;
 mod registry;
+mod rules;
+mod settings;
 
 pub use checker::{CheckOutcome, Checker};
-pub use registry::Rule;
+pub use knar_python::ast::PythonVersion;
+pub use registry::{FixAvailability, Rule};
+pub use settings::{DEFAULT_TARGET_VERSION, LinterSettings};
 
 /// Parses `source` once and returns its syntax errors and rule violations, sorted by range
-/// start. A `.pyi` path parses as a stub, anything else as Python.
-pub fn lint_source(path: &Path, source: &str) -> Vec<Diagnostic> {
+/// start. A `.pyi` path parses as a stub, anything else as Python. Only the rules whose
+/// minimum Python version is at most the target version of `settings` run.
+pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<Diagnostic> {
     let source_type = if path.extension().is_some_and(|ext| ext == "pyi") {
         PySourceType::Stub
     } else {
@@ -27,8 +33,14 @@ pub fn lint_source(path: &Path, source: &str) -> Vec<Diagnostic> {
         .iter()
         .map(|error| Diagnostic::syntax_error(error.error.to_string(), error.location))
         .collect();
+    let rules: Vec<Rule> = Rule::all()
+        .iter()
+        .copied()
+        .filter(|rule| rule.min_python_version() <= settings.target_version)
+        .collect();
+    let comment_ranges = CommentRanges::from(parsed.tokens());
     diagnostics.extend(
-        Checker::new(source, Rule::all())
+        Checker::new(source, &comment_ranges, &rules)
             .check_module(parsed.syntax())
             .diagnostics,
     );
@@ -83,17 +95,17 @@ mod tests {
     #[test]
     fn valid_source_has_no_diagnostics() {
         let source = "x = 1\nif x:\n    y = f(x, 2)\n";
-        assert!(lint_source(Path::new("a.py"), source).is_empty());
+        assert!(lint_source(Path::new("a.py"), source, &LinterSettings::default()).is_empty());
     }
 
     #[test]
     fn empty_source_has_no_diagnostics() {
-        assert!(lint_source(Path::new("a.py"), "").is_empty());
+        assert!(lint_source(Path::new("a.py"), "", &LinterSettings::default()).is_empty());
     }
 
     #[test]
     fn a_syntax_error_is_reported_as_a_syntax_error() {
-        let diagnostics = lint_source(Path::new("a.py"), INVALID);
+        let diagnostics = lint_source(Path::new("a.py"), INVALID, &LinterSettings::default());
         assert!(!diagnostics.is_empty());
         for diagnostic in &diagnostics {
             assert_eq!(diagnostic.kind, DiagnosticKind::SyntaxError);
@@ -105,7 +117,7 @@ mod tests {
     #[test]
     fn syntax_errors_carry_the_parsers_text_and_range() {
         let parsed = parse_unchecked_source(INVALID, PySourceType::Python);
-        let diagnostics = lint_source(Path::new("a.py"), INVALID);
+        let diagnostics = lint_source(Path::new("a.py"), INVALID, &LinterSettings::default());
         assert_eq!(diagnostics.len(), parsed.errors().len());
         for (diagnostic, error) in diagnostics.iter().zip(parsed.errors()) {
             assert_eq!(diagnostic.message, error.error.to_string());
@@ -116,7 +128,7 @@ mod tests {
     #[test]
     fn two_separate_syntax_errors_are_both_reported_in_order() {
         let source = "if x ==:\n    pass\ny = = 2\n";
-        let diagnostics = lint_source(Path::new("a.py"), source);
+        let diagnostics = lint_source(Path::new("a.py"), source, &LinterSettings::default());
         assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
         assert_sorted_by_start(&diagnostics);
         let map = SourceMap::new(source);
@@ -127,17 +139,96 @@ mod tests {
     #[test]
     fn a_stub_path_parses_stub_syntax() {
         let source = "def f(x: int) -> int: ...\nclass A:\n    x: int\n";
-        assert!(lint_source(Path::new("a.pyi"), source).is_empty());
+        assert!(lint_source(Path::new("a.pyi"), source, &LinterSettings::default()).is_empty());
     }
 
     #[test]
     fn a_stub_path_still_reports_syntax_errors() {
-        let diagnostics = lint_source(Path::new("pkg/a.pyi"), INVALID);
+        let diagnostics = lint_source(Path::new("pkg/a.pyi"), INVALID, &LinterSettings::default());
         assert!(!diagnostics.is_empty());
         assert!(
             diagnostics
                 .iter()
                 .all(|d| d.kind == DiagnosticKind::SyntaxError && d.fix.is_none())
+        );
+    }
+
+    // target version
+
+    const THREE_ARM_CHAIN: &str =
+        "if x == 1:\n    pass\nelif x == 2:\n    pass\nelif x == 3:\n    pass\n";
+
+    fn settings_for(target_version: PythonVersion) -> LinterSettings {
+        LinterSettings { target_version }
+    }
+
+    fn rule_diagnostics(source: &str, target_version: PythonVersion) -> Vec<Diagnostic> {
+        lint_source(Path::new("a.py"), source, &settings_for(target_version))
+    }
+
+    #[test]
+    fn the_default_target_version_is_python_3_10() {
+        assert_eq!(DEFAULT_TARGET_VERSION, PythonVersion::PY310);
+        assert_eq!(
+            LinterSettings::default().target_version,
+            DEFAULT_TARGET_VERSION
+        );
+    }
+
+    #[test]
+    fn a_three_arm_chain_is_reported_once_from_python_3_10() {
+        for version in [PythonVersion::PY310, PythonVersion::PY314] {
+            let diagnostics = rule_diagnostics(THREE_ARM_CHAIN, version);
+            assert_eq!(diagnostics.len(), 1, "{version:?}: {diagnostics:?}");
+            assert_eq!(
+                diagnostics[0].kind,
+                DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+            );
+        }
+    }
+
+    #[test]
+    fn a_three_arm_chain_is_not_reported_below_python_3_10() {
+        for version in [PythonVersion::PY39, PythonVersion::PY37] {
+            let diagnostics = rule_diagnostics(THREE_ARM_CHAIN, version);
+            assert!(diagnostics.is_empty(), "{version:?}: {diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_settings_report_a_three_arm_chain() {
+        let diagnostics = lint_source(
+            Path::new("a.py"),
+            THREE_ARM_CHAIN,
+            &LinterSettings::default(),
+        );
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    }
+
+    #[test]
+    fn syntax_errors_are_still_reported_below_python_3_10() {
+        for version in [PythonVersion::PY39, PythonVersion::PY37] {
+            let diagnostics = rule_diagnostics(INVALID, version);
+            assert!(!diagnostics.is_empty(), "{version:?}");
+            assert!(
+                diagnostics
+                    .iter()
+                    .all(|d| d.kind == DiagnosticKind::SyntaxError),
+                "{version:?}: {diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_and_a_syntax_error_below_python_3_10_report_only_the_syntax_error() {
+        let source = format!("{THREE_ARM_CHAIN}y = = 2\n");
+        let diagnostics = rule_diagnostics(&source, PythonVersion::PY39);
+        assert!(!diagnostics.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.kind == DiagnosticKind::SyntaxError),
+            "got {diagnostics:?}"
         );
     }
 

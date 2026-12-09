@@ -3,8 +3,10 @@
 use knar_diagnostics::Diagnostic;
 use knar_python::ast::visitor::{self, Visitor};
 use knar_python::ast::{Expr, ModModule, Stmt};
+use knar_python::trivia::CommentRanges;
 
 use crate::registry::Rule;
+use crate::rules::if_chain_to_match;
 
 /// What a walk found and how much it walked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -16,20 +18,35 @@ pub struct CheckOutcome {
 
 /// Walks one module and collects what the enabled rules report.
 pub struct Checker<'a> {
-    // Rules read the source for fixes and slicing; no rule exists yet in M1.
-    #[expect(dead_code, reason = "first read by a rule in M2")]
     source: &'a str,
+    comment_ranges: &'a CommentRanges,
     rules: &'a [Rule],
     outcome: CheckOutcome,
 }
 
 impl<'a> Checker<'a> {
-    pub fn new(source: &'a str, rules: &'a [Rule]) -> Self {
+    pub fn new(source: &'a str, comment_ranges: &'a CommentRanges, rules: &'a [Rule]) -> Self {
         Self {
             source,
+            comment_ranges,
             rules,
             outcome: CheckOutcome::default(),
         }
+    }
+
+    /// The source text being checked.
+    pub(crate) fn source(&self) -> &'a str {
+        self.source
+    }
+
+    /// The comments of the source being checked.
+    pub(crate) fn comment_ranges(&self) -> &'a CommentRanges {
+        self.comment_ranges
+    }
+
+    /// Records a diagnostic found by a rule.
+    pub(crate) fn report(&mut self, diagnostic: Diagnostic) {
+        self.outcome.diagnostics.push(diagnostic);
     }
 
     /// Walks every statement and expression, calling each enabled rule's hooks.
@@ -54,13 +71,21 @@ impl<'a> Checker<'a> {
         }
     }
 
-    // `Rule` has no variants yet, so these matches are empty; M2 adds one arm per rule.
-    fn run_stmt_hook(&mut self, rule: Rule, _stmt: &Stmt) {
-        match rule {}
+    // One arm per rule; a rule with no hook of a kind has an empty arm.
+    fn run_stmt_hook(&mut self, rule: Rule, stmt: &Stmt) {
+        match rule {
+            Rule::IfChainToMatch => {
+                if let Stmt::If(stmt_if) = stmt {
+                    if_chain_to_match::check_if(self, stmt_if);
+                }
+            }
+        }
     }
 
     fn run_expr_hook(&mut self, rule: Rule, _expr: &Expr) {
-        match rule {}
+        match rule {
+            Rule::IfChainToMatch => {}
+        }
     }
 }
 
@@ -81,12 +106,18 @@ impl<'a, 'ast> Visitor<'ast> for Checker<'a> {
 #[cfg(test)]
 mod tests {
     use knar_python::parser::parse_module;
+    use knar_python::trivia::CommentRanges;
 
     use super::*;
 
     fn outcome(source: &str) -> CheckOutcome {
+        outcome_with(source, &[])
+    }
+
+    fn outcome_with(source: &str, rules: &[Rule]) -> CheckOutcome {
         let parsed = parse_module(source).expect("the test source is valid Python");
-        Checker::new(source, &[]).check_module(parsed.syntax())
+        let comment_ranges = CommentRanges::from(parsed.tokens());
+        Checker::new(source, &comment_ranges, rules).check_module(parsed.syntax())
     }
 
     fn counts(source: &str) -> (usize, usize) {
@@ -133,5 +164,48 @@ mod tests {
     fn no_rules_means_no_diagnostics() {
         let outcome = outcome("x = 1\nif x:\n    y = f(x, 2)\n");
         assert!(outcome.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn the_checker_exposes_the_source_and_the_comment_ranges() {
+        let source = "x = 1  # one\ny = 2\n";
+        let parsed = parse_module(source).expect("the test source is valid Python");
+        let comment_ranges = CommentRanges::from(parsed.tokens());
+        let checker = Checker::new(source, &comment_ranges, &[]);
+        assert_eq!(checker.source(), source);
+        assert_eq!(checker.comment_ranges().len(), 1);
+    }
+
+    #[test]
+    fn a_checker_without_comment_ranges_sees_none() {
+        let comment_ranges = CommentRanges::default();
+        let checker = Checker::new("x = 1\n", &comment_ranges, &[]);
+        assert_eq!(checker.comment_ranges().len(), 0);
+    }
+
+    #[test]
+    fn an_enabled_rule_reports_through_the_checker() {
+        let source = "if x == 1:\n    pass\nelif x == 2:\n    pass\nelif x == 3:\n    pass\n";
+        let outcome = outcome_with(source, &[Rule::IfChainToMatch]);
+        assert_eq!(
+            outcome.diagnostics.len(),
+            1,
+            "got {:?}",
+            outcome.diagnostics
+        );
+        assert_eq!(
+            outcome.diagnostics[0].kind,
+            knar_diagnostics::DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+        );
+    }
+
+    #[test]
+    fn a_disabled_rule_reports_nothing_and_counts_stay_the_same() {
+        let source = "if x == 1:\n    pass\nelif x == 2:\n    pass\nelif x == 3:\n    pass\n";
+        let disabled = outcome_with(source, &[]);
+        let enabled = outcome_with(source, &[Rule::IfChainToMatch]);
+        assert!(disabled.diagnostics.is_empty());
+        assert_eq!(disabled.statements_visited, enabled.statements_visited);
+        assert_eq!(disabled.expressions_visited, enabled.expressions_visited);
     }
 }
