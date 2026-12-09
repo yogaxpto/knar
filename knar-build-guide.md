@@ -189,7 +189,7 @@ Ship **KNR001 + KNR002** in v0.1. Everything else comes later.
 
 ---
 
-## 6. KNR001 semantics — when the conversion is equivalent
+## 6. KNR001 and KNR002 semantics — when the conversion is equivalent
 
 This is the heart of the project. Get it right and document it on the rule page.
 
@@ -245,6 +245,22 @@ match status:
         fail(status)
 ```
 
+**KNR002 trigger:** an `if` with at least 3 arms where every condition is `isinstance(x, C)` on the *same* subject, with `C` a class name, a dotted name or a literal tuple of them (or an `or` of these), and an optional `else`. The fix is a `match` with `case C():` patterns. Its full conditions are on `docs/rules/KNR002.md`.
+
+**KNR002: bail out (don't report) when:**
+1. **Target version < 3.10.**
+2. **Fewer than 3 arms.**
+3. **Subject is not a plain name or attribute chain**, or differs between branches.
+4. **`isinstance` is called another way:** an attribute (`builtins.isinstance`), keyword arguments, `*args`, or not exactly two arguments.
+5. **The second argument is not a class name or a non-empty tuple of them:** a call, a subscript, a starred item, a nested tuple, the empty tuple, or a union (`int | str`).
+6. **`not` or `and` in a condition**, or `isinstance` arms mixed with KNR001 comparisons.
+
+**KNR002: report without a safe fix when:**
+7. **A class is not a safe name** (Unsafe, applied only by `--unsafe-fixes`). `case C():` raises `TypeError` when `C` is not a class, and `isinstance` also accepts a tuple, a union or a `typing` alias (`NUMBERS = (int, float)`), so only two kinds are proven: a builtin type name not bound in the module, and a class bound once at module scope with no decorator and no keywords. Imported and dotted names, constants, aliases, any class after the first item of a tuple (the chain looks up every item, `case A() | B():` stops early), and every name in a module with a star import are unsafe.
+8. **The module binds `isinstance`.** The chain calls that binding, `case` runs the built-in. Display-only, never applied.
+9. **A body on its header's line, or a backslash continuation in a body.** Display-only.
+10. **The rewrite cannot be built exactly:** a comment before a colon, a multi-line string in a body, a class written across lines, indentation that does not extend the `if`'s (tabs, form feeds). No fix.
+
 ---
 
 ## 7. CLI and configuration
@@ -291,11 +307,13 @@ Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept 
 4. **Differential (behaviour) tests**: the most important layer.
    - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
-   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI.
+   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
+   - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
-6. **End-to-end test**: KNR001 over Django at the commit pinned in `tests/e2e/corpus.toml`.
-   - It lives in `tests/e2e/`, runs in CI on every PR and push to `main`, and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary).
+6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.
+   - It lives in `tests/e2e/` (`test_rules_on_django.py`), runs in CI on every PR and push to `main`, and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary).
    - It checks that `knar check` neither crashes nor reports a syntax error CPython accepts, that the findings match the snapshot in `tests/e2e/snapshots/`, that `--diff` equals `--fix`, that every fixed file compiles on the corpus's minimum Python and on 3.14, that only files with a fixable finding change, that a second `--fix` is a no-op, and that Django's full test suite gives the same result before and after the fix.
+   - It also runs `--fix --unsafe-fixes` on a second copy with the same checks. The safe-fixed tree must keep Django's suite result; the unsafe-fixed tree's result is reported, never failing the job.
    - Re-accept the snapshot with `KNAR_E2E_UPDATE=1`. To bump the corpus, edit the commit in `corpus.toml`, re-accept, and review the snapshot diff.
    - It differs from the ecosystem run: the e2e test is a pass/fail correctness test on one pinned project, run on every change; the ecosystem run is a manual review of diffs and timings over several repositories before a release.
 
@@ -360,7 +378,7 @@ manifest-path = "crates/knar/Cargo.toml"
 - [x] KNR001 diagnostics only, all bail-out conditions from §6.
 - [x] KNR001 fix with text edits, re-parse guard, `--fix` / `--diff`.
 - [x] Differential test harness.
-- [ ] KNR002 (isinstance chains).
+- [x] KNR002 (isinstance chains).
 - [ ] Release via maturin and add the pre-commit hook.
 
 **M3: Config and polish (v0.2)**
