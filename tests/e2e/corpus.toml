@@ -1,0 +1,21 @@
+# The real-world corpus the end-to-end test (`tests/e2e/test_knr001_django.py`) runs knar over.
+#
+# Each project is pinned to one full commit SHA; the test fetches that commit only
+# (`git fetch --depth 1`) into a cache outside the repository and never vendors its source.
+#
+# To move to a newer release: edit `tag` and `commit` (the peeled commit of the tag, `git ls-remote
+# <url> refs/tags/<tag>^{}`), check `requires_python`, then run
+# `KNAR_E2E=1 KNAR_E2E_UPDATE=1 python3.12 -m pytest tests/e2e`, review the rewritten
+# `tests/e2e/snapshots/<name>.txt` and commit it together with this file.
+
+[[project]]
+name = "django"
+url = "https://github.com/django/django"
+tag = "6.1.4"
+commit = "839abf0081a919cce3b73c11830df1a3482f2443"
+# The lowest Python version the project supports (its `requires-python` lower bound).
+requires_python = "3.12"
+# The requirements file Django's own test suite needs, relative to the checkout.
+test_requirements = "tests/requirements/py3.txt"
+# These need system libraries to build; the tests that use them skip on both trees alike.
+skip_requirements = ["pylibmc", "pywatchman"]

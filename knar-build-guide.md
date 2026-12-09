@@ -293,6 +293,11 @@ Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept 
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
    - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
+6. **End-to-end test**: KNR001 over Django at the commit pinned in `tests/e2e/corpus.toml`.
+   - It lives in `tests/e2e/`, runs in CI on every PR and push to `main`, and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary).
+   - It checks that `knar check` neither crashes nor reports a syntax error CPython accepts, that the findings match the snapshot in `tests/e2e/snapshots/`, that `--diff` equals `--fix`, that every fixed file compiles on the corpus's minimum Python and on 3.14, that only files with a fixable finding change, that a second `--fix` is a no-op, and that Django's full test suite gives the same result before and after the fix.
+   - Re-accept the snapshot with `KNAR_E2E_UPDATE=1`. To bump the corpus, edit the commit in `corpus.toml`, re-accept, and review the snapshot diff.
+   - It differs from the ecosystem run: the e2e test is a pass/fail correctness test on one pinned project, run on every change; the ecosystem run is a manual review of diffs and timings over several repositories before a release.
 
 ---
 
