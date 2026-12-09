@@ -1,61 +1,113 @@
-# KNR001 findings on django 6.1.4 (https://github.com/django/django) at 839abf0081a919cce3b73c11830df1a3482f2443
-# path:row:column applicability; rewrite with KNAR_E2E=1 KNAR_E2E_UPDATE=1
-django/contrib/admin/templatetags/admin_list.py:42:5 safe
-django/contrib/gis/db/backends/oracle/operations.py:155:13 safe
-django/contrib/gis/db/models/functions.py:598:9 safe
-django/contrib/gis/feeds.py:75:21 safe
-django/contrib/gis/gdal/geometries.py:283:9 safe
-django/contrib/gis/gdal/geometries.py:297:9 safe
-django/contrib/gis/gdal/geomtype.py:132:9 safe
-django/contrib/gis/geos/point.py:110:9 safe
-django/contrib/gis/geos/prototypes/errcheck.py:54:5 safe
-django/contrib/gis/geos/prototypes/io.py:302:13 safe
-django/contrib/gis/utils/layermapping.py:172:9 safe
-django/contrib/gis/utils/ogrinspect.py:255:13 safe
-django/contrib/humanize/templatetags/humanize.py:199:5 safe
-django/core/files/storage/mixins.py:4:9 safe
-django/core/handlers/asgi.py:96:13 safe
-django/core/mail/message.py:530:9 safe
-django/core/management/commands/makemessages.py:634:9 safe
-django/core/management/commands/migrate.py:394:13 safe
-django/db/backends/mysql/introspection.py:59:13 safe
-django/db/backends/mysql/introspection.py:66:13 safe
-django/db/backends/mysql/operations.py:45:9 safe
-django/db/backends/mysql/operations.py:269:9 safe
-django/db/backends/mysql/operations.py:284:9 safe
-django/db/backends/oracle/operations.py:84:9 safe
-django/db/backends/oracle/operations.py:109:9 safe
-django/db/backends/oracle/operations.py:175:9 safe
-django/db/backends/oracle/operations.py:204:9 safe
-django/db/backends/oracle/operations.py:216:9 safe
-django/db/backends/oracle/operations.py:626:9 safe
-django/db/backends/oracle/schema.py:135:13 safe
-django/db/backends/postgresql/introspection.py:57:13 safe
-django/db/backends/postgresql/operations.py:89:9 safe
-django/db/backends/sqlite3/_functions.py:145:5 safe
-django/db/backends/sqlite3/_functions.py:171:5 safe
-django/db/backends/sqlite3/_functions.py:198:5 safe
-django/db/backends/sqlite3/_functions.py:216:5 safe
-django/db/backends/sqlite3/_functions.py:277:5 safe
-django/db/backends/sqlite3/operations.py:275:9 safe
-django/db/migrations/questioner.py:215:13 safe
-django/db/migrations/state.py:841:17 safe
-django/db/models/fields/json.py:449:9 safe
-django/forms/fields.py:849:9 display-only
-django/http/request.py:459:9 safe
-django/tasks/base.py:235:9 safe
-django/template/base.py:546:13 safe
-django/template/loader_tags.py:346:9 safe
-django/templatetags/i18n.py:510:9 safe
-django/test/utils.py:606:17 safe
-django/utils/translation/template.py:86:13 safe
-django/utils/translation/template.py:180:13 safe
-django/views/generic/dates.py:227:9 display-only
-tests/backends/tests.py:321:9 safe
-tests/db_functions/test_uuid.py:66:9 safe
-tests/db_functions/test_uuid.py:81:9 safe
-tests/fixtures/tests.py:127:9 safe
-tests/gis_tests/tests.py:40:13 safe
-tests/mail/test_deprecated.py:456:17 safe
-tests/mail/tests.py:1457:21 safe
-tests/model_forms/models.py:405:9 safe
+# knar findings (KNR001, KNR002) on django 6.1.4 (https://github.com/django/django) at 839abf0081a919cce3b73c11830df1a3482f2443
+# path:row:column code applicability; rewrite with KNAR_E2E=1 KNAR_E2E_UPDATE=1
+django/contrib/admin/templatetags/admin_list.py:42:5 KNR001 safe
+django/contrib/admin/utils.py:261:5 KNR002 unsafe
+django/contrib/admin/widgets.py:140:13 KNR002 safe
+django/contrib/gis/db/backends/oracle/operations.py:155:13 KNR001 safe
+django/contrib/gis/db/models/functions.py:598:9 KNR001 safe
+django/contrib/gis/feeds.py:75:21 KNR001 safe
+django/contrib/gis/gdal/datasource.py:94:9 KNR002 safe
+django/contrib/gis/gdal/driver.py:46:9 KNR002 unsafe
+django/contrib/gis/gdal/geometries.py:283:9 KNR001 safe
+django/contrib/gis/gdal/geometries.py:297:9 KNR001 safe
+django/contrib/gis/gdal/geometries.py:479:9 KNR002 unsafe
+django/contrib/gis/gdal/geometries.py:782:9 KNR002 safe
+django/contrib/gis/gdal/geomtype.py:83:9 KNR002 safe
+django/contrib/gis/gdal/geomtype.py:114:9 KNR002 safe
+django/contrib/gis/gdal/geomtype.py:132:9 KNR001 safe
+django/contrib/gis/gdal/layer.py:44:9 KNR002 unsafe
+django/contrib/gis/gdal/raster/source.py:92:9 KNR002 unsafe
+django/contrib/gis/gdal/raster/source.py:357:9 KNR002 unsafe
+django/contrib/gis/gdal/raster/source.py:536:9 KNR002 unsafe
+django/contrib/gis/geos/geometry.py:773:9 KNR002 unsafe
+django/contrib/gis/geos/point.py:110:9 KNR001 safe
+django/contrib/gis/geos/prototypes/errcheck.py:54:5 KNR001 safe
+django/contrib/gis/geos/prototypes/io.py:302:13 KNR001 safe
+django/contrib/gis/geos/prototypes/io.py:354:9 KNR002 unsafe
+django/contrib/gis/measure.py:330:9 KNR002 unsafe
+django/contrib/gis/sitemaps/kml.py:32:13 KNR002 unsafe
+django/contrib/gis/utils/layermapping.py:172:9 KNR001 safe
+django/contrib/gis/utils/layermapping.py:183:13 KNR002 unsafe
+django/contrib/gis/utils/layermapping.py:235:13 KNR002 unsafe
+django/contrib/gis/utils/layermapping.py:330:9 KNR002 safe
+django/contrib/gis/utils/layermapping.py:358:13 KNR002 unsafe
+django/contrib/gis/utils/ogrinfo.py:18:5 KNR002 unsafe
+django/contrib/gis/utils/ogrinspect.py:33:5 KNR002 unsafe
+django/contrib/gis/utils/ogrinspect.py:149:5 KNR002 unsafe
+django/contrib/gis/utils/ogrinspect.py:255:13 KNR001 safe
+django/contrib/humanize/templatetags/humanize.py:199:5 KNR001 safe
+django/core/checks/model_checks.py:169:9 KNR002 unsafe
+django/core/checks/urls.py:85:5 KNR002 safe
+django/core/exceptions.py:166:9 KNR002 safe
+django/core/files/storage/mixins.py:4:9 KNR001 safe
+django/core/handlers/asgi.py:96:13 KNR001 safe
+django/core/handlers/exception.py:65:5 KNR002 unsafe
+django/core/mail/message.py:308:17 KNR002 unsafe
+django/core/mail/message.py:508:17 KNR002 unsafe
+django/core/mail/message.py:530:9 KNR001 safe
+django/core/management/commands/makemessages.py:634:9 KNR001 safe
+django/core/management/commands/migrate.py:394:13 KNR001 safe
+django/core/serializers/json.py:92:9 KNR002 unsafe
+django/db/backends/base/operations.py:561:9 KNR002 unsafe
+django/db/backends/mysql/introspection.py:59:13 KNR001 safe
+django/db/backends/mysql/introspection.py:66:13 KNR001 safe
+django/db/backends/mysql/operations.py:45:9 KNR001 safe
+django/db/backends/mysql/operations.py:269:9 KNR001 safe
+django/db/backends/mysql/operations.py:284:9 KNR001 safe
+django/db/backends/oracle/operations.py:84:9 KNR001 safe
+django/db/backends/oracle/operations.py:109:9 KNR001 safe
+django/db/backends/oracle/operations.py:175:9 KNR001 safe
+django/db/backends/oracle/operations.py:204:9 KNR001 safe
+django/db/backends/oracle/operations.py:216:9 KNR001 safe
+django/db/backends/oracle/operations.py:626:9 KNR001 safe
+django/db/backends/oracle/schema.py:30:9 KNR002 unsafe
+django/db/backends/oracle/schema.py:135:13 KNR001 safe
+django/db/backends/postgresql/introspection.py:57:13 KNR001 safe
+django/db/backends/postgresql/operations.py:89:9 KNR001 safe
+django/db/backends/sqlite3/_functions.py:145:5 KNR001 safe
+django/db/backends/sqlite3/_functions.py:171:5 KNR001 safe
+django/db/backends/sqlite3/_functions.py:198:5 KNR001 safe
+django/db/backends/sqlite3/_functions.py:216:5 KNR001 safe
+django/db/backends/sqlite3/_functions.py:277:5 KNR001 safe
+django/db/backends/sqlite3/operations.py:275:9 KNR001 safe
+django/db/migrations/operations/fields.py:143:13 KNR002 safe
+django/db/migrations/operations/models.py:230:13 KNR002 unsafe
+django/db/migrations/operations/models.py:308:13 KNR002 safe
+django/db/migrations/questioner.py:215:13 KNR001 safe
+django/db/migrations/state.py:841:17 KNR001 safe
+django/db/models/expressions.py:1007:9 KNR002 unsafe
+django/db/models/fields/__init__.py:1496:9 KNR002 unsafe
+django/db/models/fields/__init__.py:2633:9 KNR002 unsafe
+django/db/models/fields/json.py:449:9 KNR001 safe
+django/db/models/fields/related_descriptors.py:1507:17 KNR002 unsafe
+django/db/models/fields/tuple_lookups.py:120:13 KNR002 unsafe
+django/db/models/functions/datetime.py:265:9 KNR002 unsafe
+django/db/models/utils.py:12:9 KNR002 safe
+django/forms/fields.py:849:9 KNR001 display-only
+django/http/request.py:459:9 KNR001 safe
+django/http/response.py:56:13 KNR002 safe
+django/tasks/base.py:235:9 KNR001 safe
+django/template/base.py:546:13 KNR001 safe
+django/template/loader_tags.py:346:9 KNR001 safe
+django/template/response.py:71:9 KNR002 safe
+django/templatetags/i18n.py:510:9 KNR001 safe
+django/templatetags/tz.py:59:5 KNR002 unsafe
+django/test/utils.py:606:17 KNR001 safe
+django/utils/formats.py:201:5 KNR002 unsafe
+django/utils/formats.py:223:5 KNR002 unsafe
+django/utils/timezone.py:95:5 KNR002 unsafe
+django/utils/translation/template.py:86:13 KNR001 safe
+django/utils/translation/template.py:180:13 KNR001 safe
+django/views/generic/dates.py:227:9 KNR001 display-only
+django/views/i18n.py:189:17 KNR002 safe
+tests/backends/tests.py:321:9 KNR001 safe
+tests/db_functions/test_uuid.py:66:9 KNR001 safe
+tests/db_functions/test_uuid.py:81:9 KNR001 safe
+tests/fixtures/tests.py:127:9 KNR001 safe
+tests/forms_tests/field_tests/test_filepathfield.py:12:5 KNR002 safe
+tests/gis_tests/geos_tests/test_geos.py:1283:17 KNR002 unsafe
+tests/gis_tests/geos_tests/test_geos.py:1295:17 KNR002 unsafe
+tests/gis_tests/tests.py:40:13 KNR001 safe
+tests/mail/test_deprecated.py:456:17 KNR001 safe
+tests/mail/tests.py:1457:21 KNR001 safe
+tests/model_forms/models.py:405:9 KNR001 safe

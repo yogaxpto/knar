@@ -1,4 +1,5 @@
-# The real-world corpus the end-to-end test (`tests/e2e/test_knr001_django.py`) runs knar over.
+# The real-world corpus the end-to-end test (`tests/e2e/test_rules_on_django.py`, KNR001 and KNR002)
+# runs knar over.
 #
 # Each project is pinned to one full commit SHA; the test fetches that commit only
 # (`git fetch --depth 1`) into a cache outside the repository and never vendors its source.

@@ -56,10 +56,11 @@ jobs:
         env:
           KNAR_BIN: target/debug/knar
 
-  # End-to-end correctness of KNR001 on real code: knar checks and fixes the
-  # whole Django tree pinned in tests/e2e/corpus.toml, and Django's full test
-  # suite must give the same result before and after the fix. The slowest job:
-  # it runs Django's full suite twice. Never narrowed to changed files.
+  # End-to-end correctness of KNR001 and KNR002 on real code: knar checks and
+  # fixes the whole Django tree pinned in tests/e2e/corpus.toml, and Django's
+  # full test suite must give the same result before and after the fix (after
+  # --unsafe-fixes a difference is reported, not failed). The slowest job: it
+  # runs Django's full suite three times. Never narrowed to changed files.
   e2e:
     name: e2e (django)
     runs-on: ubuntu-latest
