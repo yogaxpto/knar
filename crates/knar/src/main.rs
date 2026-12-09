@@ -1,15 +1,25 @@
 //! The `knar` command line.
 
+mod args;
+mod check;
+mod printer;
+
 use std::process::ExitCode;
 
 use clap::Parser;
 
-/// A fast Python linter for cleaner control flow, written in Rust.
-#[derive(Debug, Parser)]
-#[command(name = "knar", version, about)]
-struct Cli {}
+use crate::args::{Cli, Command};
 
 fn main() -> ExitCode {
-    let _cli = Cli::parse();
-    ExitCode::SUCCESS
+    let cli = Cli::parse();
+    let result = match cli.command {
+        Command::Check(args) => check::check(&args),
+    };
+    match result {
+        Ok(status) => status.into(),
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::from(2)
+        }
+    }
 }

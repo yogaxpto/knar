@@ -25,7 +25,7 @@ match status:
 
 knar follows the same idea as [Ruff](https://github.com/astral-sh/ruff): a tool built in Rust so that Python projects work better. It is fast, ships as a single binary installable with `pip` or `uv`, and is configured from `pyproject.toml`. It only offers a fix when the rewrite provably keeps the code's behaviour.
 
-**Status:** early development. Nothing is usable yet; the published `0.0.0` releases are placeholders.
+**Status:** early development. `knar check` finds the Python files under the given paths and reports syntax errors (text or JSON); no rules yet. The published `0.0.0` releases are placeholders.
 
 ## License
 

@@ -345,8 +345,8 @@ manifest-path = "crates/knar/Cargo.toml"
 - [x] Workspace skeleton, CI (fmt, clippy `-D warnings`, test), MIT license.
 
 **M1: Parse and walk**
-- [ ] `knar check` discovers files, parses them in parallel, and reports syntax errors cleanly.
-- [ ] `Checker` + visitor + an empty rule registry; `--output-format text|json`.
+- [x] `knar check` discovers files, parses them in parallel, and reports syntax errors cleanly.
+- [x] `Checker` + visitor + an empty rule registry; `--output-format text|json`.
 
 **M2: First rule (v0.1.0)**
 - [ ] KNR001 diagnostics only, all bail-out conditions from §6.
