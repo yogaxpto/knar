@@ -84,6 +84,14 @@ define_rules! {
         FixAvailability::Sometimes,
         PythonVersion::PY310
     ),
+    (
+        IsinstanceChainToMatch,
+        "KNR002",
+        "isinstance-chain-to-match",
+        "`if`/`elif` chain of `isinstance` checks on one subject can be a `match` statement",
+        FixAvailability::Sometimes,
+        PythonVersion::PY310
+    ),
 }
 
 #[cfg(test)]
@@ -93,8 +101,14 @@ mod tests {
     use super::{FixAvailability, Rule};
 
     #[test]
-    fn the_registry_holds_exactly_if_chain_to_match() {
-        assert_eq!(Rule::all(), &[Rule::IfChainToMatch]);
+    fn the_registry_holds_exactly_the_two_rules_in_declaration_order() {
+        assert_eq!(Rule::all().len(), 2);
+        assert_eq!(Rule::all()[0], Rule::IfChainToMatch);
+        let codes: Vec<&str> = Rule::all()
+            .iter()
+            .map(|rule| rule.code().as_str())
+            .collect();
+        assert_eq!(codes, ["KNR001", "KNR002"]);
     }
 
     #[test]
@@ -106,8 +120,16 @@ mod tests {
     fn from_code_is_none_for_other_inputs() {
         assert_eq!(Rule::from_code("knr001"), None);
         assert_eq!(Rule::from_code(""), None);
-        assert_eq!(Rule::from_code("KNR002"), None);
+        assert_eq!(Rule::from_code("knr002"), None);
+        assert_eq!(Rule::from_code("KNR003"), None);
         assert_eq!(Rule::from_code("E501"), None);
+    }
+
+    #[test]
+    fn from_code_finds_knr002_by_its_exact_code() {
+        let rule = Rule::from_code("KNR002").expect("KNR002 is registered");
+        assert_eq!(Some(rule), Rule::all().get(1).copied());
+        assert_ne!(rule, Rule::IfChainToMatch);
     }
 
     #[test]
@@ -118,6 +140,19 @@ mod tests {
         assert_eq!(
             rule.summary(),
             "`if`/`elif` chain comparing one subject against literals can be a `match` statement"
+        );
+        assert_eq!(rule.fix_availability(), FixAvailability::Sometimes);
+        assert_eq!(rule.min_python_version(), PythonVersion::PY310);
+    }
+
+    #[test]
+    fn isinstance_chain_to_match_metadata() {
+        let rule = Rule::from_code("KNR002").expect("KNR002 is registered");
+        assert_eq!(rule.code().as_str(), "KNR002");
+        assert_eq!(rule.name(), "isinstance-chain-to-match");
+        assert_eq!(
+            rule.summary(),
+            "`if`/`elif` chain of `isinstance` checks on one subject can be a `match` statement"
         );
         assert_eq!(rule.fix_availability(), FixAvailability::Sometimes);
         assert_eq!(rule.min_python_version(), PythonVersion::PY310);

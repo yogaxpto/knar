@@ -5,7 +5,9 @@
 //! only worth reporting ([`Verdict::NoFix`]). [`check_if`] is the checker hook that reports it and
 //! attaches the rewrite: a `Safe` fix for a fixable chain, a `DisplayOnly` one for a chain whose
 //! rewrite is exact but not proven equivalent, and none when the text cannot be rewritten
-//! exactly (see [`fix`]).
+//! exactly. The arms, the text bail-outs and the `match` text are built by the module
+//! [`match_chain`], which this rule shares with the other rules that rewrite a chain; what
+//! decides whether the rewrite is equivalent stays here.
 //!
 //! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
 //! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
@@ -23,18 +25,17 @@
 
 use std::collections::HashSet;
 
-use knar_diagnostics::{Applicability, Diagnostic, Edit, Fix};
-use knar_python::ast::{BoolOp, CmpOp, Expr, Number, StmtIf, UnaryOp};
+use knar_diagnostics::{Applicability, Diagnostic, Fix};
+use knar_python::ast::{CmpOp, Expr, Number, StmtIf, UnaryOp};
 use knar_python::text_size::{Ranged, TextRange, TextSize};
-use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
+use knar_python::trivia::CommentRanges;
 
 use crate::checker::Checker;
 use crate::registry::Rule;
-
-mod fix;
-
-/// Fewest arms (`if`, `elif`s and `else`) a chain needs to be reported.
-const MIN_ARMS: usize = 3;
+use crate::rules::match_chain::{
+    self, Arm, CasePattern, MIN_ARMS, PatternKind, TextBailOut, conditions, dotted_text,
+    flatten_or, match_fix,
+};
 
 /// The parsed chain. The fix builder builds the `match` from this.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,39 +46,6 @@ pub(crate) struct IfChain {
     pub arms: Vec<Arm>,
     /// Whether the chain can be rewritten without changing behaviour.
     pub verdict: Verdict,
-}
-
-/// One `if`, `elif` or `else` of the chain.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Arm {
-    /// From the `if`/`elif`/`else` keyword to the end of its colon (colon included).
-    pub header: TextRange,
-    /// Source order; `x in (1, 2)` and `x == 1 or x == 2` give two each.
-    pub patterns: Vec<CasePattern>,
-    /// From the start of the first body statement to the end of the last.
-    pub body: TextRange,
-}
-
-/// A compared value, as the `case` pattern that would replace the comparison.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CasePattern {
-    /// The source range of the compared value: `200`, `-2.5`, `"a"`, `Color.RED`, `None`. Its
-    /// text is sliced verbatim into the case, unless `canonical` is set.
-    pub range: TextRange,
-    /// The text of a [`PatternKind::Value`] in the case: its dotted name without the parentheses
-    /// or blanks the source may hold (`(C).A` is `C.A`).
-    pub canonical: Option<String>,
-    pub kind: PatternKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PatternKind {
-    /// A number, string or bytes literal: matched with `==`.
-    Literal,
-    /// A dotted name such as `Color.RED`: matched with `==`.
-    Value,
-    /// `None`, `True` or `False`: matched with `is`.
-    Singleton,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,16 +121,9 @@ pub(crate) fn analyze(
     if stmt.elif_else_clauses.len() + 1 < MIN_ARMS {
         return None;
     }
-    let conditions: Vec<&Expr> = std::iter::once(&*stmt.test)
-        .chain(
-            stmt.elif_else_clauses
-                .iter()
-                .filter_map(|clause| clause.test.as_ref()),
-        )
-        .collect();
-    let comparisons = conditions
-        .iter()
-        .map(|condition| comparisons_of(condition))
+    let comparisons = conditions(stmt)
+        .into_iter()
+        .map(comparisons_of)
         .collect::<Option<Vec<_>>>()?;
 
     let first = comparisons.first()?.first()?;
@@ -211,14 +172,18 @@ fn fix_of(
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<Fix> {
-    let text = fix::match_text(stmt, chain, source, comment_ranges)?;
     let applicability = match chain.verdict {
         Verdict::Fixable => Applicability::Safe,
         Verdict::NoFix(_) => Applicability::DisplayOnly,
     };
-    let edit = Edit::replacement(text, stmt.range());
-    let fix = Fix::new(vec![edit], applicability).ok()?;
-    Some(fix.with_message("Convert to `match`"))
+    match_fix(
+        stmt,
+        &chain.subject,
+        &chain.arms,
+        applicability,
+        source,
+        comment_ranges,
+    )
 }
 
 /// The `or`-separated comparisons of one condition, each with exactly one operator.
@@ -239,17 +204,6 @@ fn comparisons_of(condition: &Expr) -> Option<Vec<Comparison<'_>>> {
             _ => None,
         })
         .collect()
-}
-
-fn flatten_or<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match expr {
-        Expr::BoolOp(bool_op) if bool_op.op == BoolOp::Or => {
-            for value in &bool_op.values {
-                flatten_or(value, out);
-            }
-        }
-        _ => out.push(expr),
-    }
 }
 
 /// Parses every comparison of every condition against `subject`, in source order.
@@ -430,18 +384,6 @@ fn number_key(number: &Number, negative: bool, range: TextRange, source: &str) -
     }
 }
 
-/// `a`, `a.b`, `a.b.c` as canonical text; `None` for anything else.
-fn dotted_text(expr: &Expr) -> Option<String> {
-    match expr {
-        Expr::Name(name) => Some(name.id.to_string()),
-        Expr::Attribute(attribute) => {
-            let root = dotted_text(&attribute.value)?;
-            Some(format!("{root}.{}", attribute.attr))
-        }
-        _ => None,
-    }
-}
-
 /// Assembles the arms (headers and bodies) and decides the verdict.
 fn build_chain(
     stmt: &StmtIf,
@@ -452,36 +394,11 @@ fn build_chain(
 ) -> Option<IfChain> {
     let (patterns, keys): (Vec<CasePattern>, Vec<ValueKey>) = findings.patterns.into_iter().unzip();
     let mut remaining = patterns.into_iter();
-    let mut counts = counts.into_iter();
-
-    let first_arm = (stmt.range.start(), Some(&*stmt.test), &stmt.body[..]);
-    let later_arms = stmt
-        .elif_else_clauses
-        .iter()
-        .map(|clause| (clause.range.start(), clause.test.as_ref(), &clause.body[..]));
-
-    let mut arms = Vec::new();
-    let mut comment_in_header = false;
-    let mut multi_line_string = false;
-    let mut line_continuation = false;
-    let mut body_on_header = false;
-    for (keyword_start, test, body) in std::iter::once(first_arm).chain(later_arms) {
-        let (header, colon_start) = header(keyword_start, test, source)?;
-        comment_in_header |= comment_ranges.intersects(TextRange::new(keyword_start, colon_start));
-        let patterns = match test {
-            Some(_) => remaining.by_ref().take(counts.next()?).collect(),
-            None => Vec::new(),
-        };
-        multi_line_string |= fix::has_multi_line_string(body, source);
-        let arm = Arm {
-            header,
-            patterns,
-            body: TextRange::new(body.first()?.start(), body.last()?.end()),
-        };
-        line_continuation |= fix::has_line_continuation(arm.body, source, comment_ranges);
-        body_on_header |= fix::body_on_header_line(&arm, source);
-        arms.push(arm);
-    }
+    let per_condition = counts
+        .into_iter()
+        .map(|count| remaining.by_ref().take(count).collect())
+        .collect();
+    let (arms, text_bail_out) = match_chain::arms(stmt, per_condition, source, comment_ranges)?;
 
     let mut seen = HashSet::new();
     let duplicate = arms
@@ -495,14 +412,13 @@ fn build_chain(
         Verdict::NoFix(NoFixReason::EqualsSingleton)
     } else if findings.singleton_in_membership {
         Verdict::NoFix(NoFixReason::SingletonInMembership)
-    } else if comment_in_header {
-        Verdict::NoFix(NoFixReason::CommentInHeader)
-    } else if multi_line_string {
-        Verdict::NoFix(NoFixReason::MultiLineString)
-    } else if line_continuation {
-        Verdict::NoFix(NoFixReason::LineContinuation)
-    } else if body_on_header {
-        Verdict::NoFix(NoFixReason::BodyOnHeaderLine)
+    } else if let Some(bail_out) = text_bail_out {
+        Verdict::NoFix(match bail_out {
+            TextBailOut::CommentInHeader => NoFixReason::CommentInHeader,
+            TextBailOut::MultiLineString => NoFixReason::MultiLineString,
+            TextBailOut::LineContinuation => NoFixReason::LineContinuation,
+            TextBailOut::BodyOnHeaderLine => NoFixReason::BodyOnHeaderLine,
+        })
     } else if findings.set_membership {
         Verdict::NoFix(NoFixReason::SetMembership)
     } else if findings.literal_compared_first {
@@ -515,29 +431,6 @@ fn build_chain(
         arms,
         verdict,
     })
-}
-
-/// The header of an arm: its keyword to its colon (included), and the offset of the colon.
-/// The colon is found with the tokenizer, so a `:` in a string or a lambda never fools it.
-fn header(
-    keyword_start: TextSize,
-    test: Option<&Expr>,
-    source: &str,
-) -> Option<(TextRange, TextSize)> {
-    let search_from = match test {
-        Some(test) => test.end(),
-        None => keyword_start + TextSize::of("else"),
-    };
-    for token in SimpleTokenizer::starts_at(search_from, source).skip_trivia() {
-        match token.kind() {
-            SimpleTokenKind::RParen => {}
-            SimpleTokenKind::Colon => {
-                return Some((TextRange::new(keyword_start, token.end()), token.start()));
-            }
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[cfg(test)]

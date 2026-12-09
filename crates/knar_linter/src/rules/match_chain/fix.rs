@@ -1,5 +1,5 @@
 //! The text of the `match` statement that replaces a reported chain, and the body checks that
-//! decide whether that rewrite is exact.
+//! decide whether that rewrite is exact. Both rules that rewrite a chain share it.
 //!
 //! The rewrite slices every body out of the source and inserts one indent unit after the `if`'s
 //! indentation on each of its lines, so it is only exact when that changes nothing but the
@@ -15,7 +15,7 @@ use knar_python::source_file::find_newline;
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::CommentRanges;
 
-use super::{Arm, IfChain};
+use super::Arm;
 
 /// The indent unit of a chain whose first body is on its header line, and so shows none.
 const DEFAULT_UNIT: &str = "    ";
@@ -29,24 +29,20 @@ const TAB_STOP: usize = 8;
 /// feed in the indentation of a line of the chain, a line that does not start with the `if`'s
 /// indentation (a comment-only line apart), or tab-indented lines under a unit whose width is not
 /// a multiple of a tab stop.
-pub(super) fn match_text(
+pub(crate) fn match_text(
     stmt: &StmtIf,
-    chain: &IfChain,
+    subject: &str,
+    arms: &[Arm],
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<String> {
-    if chain
-        .arms
-        .iter()
-        .any(|arm| comment_ranges.intersects(arm.header))
-    {
+    if arms.iter().any(|arm| comment_ranges.intersects(arm.header)) {
         return None;
     }
     if bodies(stmt).any(|body| has_multi_line_string(body, source)) {
         return None;
     }
-    if chain
-        .arms
+    if arms
         .iter()
         .flat_map(|arm| &arm.patterns)
         .any(|pattern| has_line_break(&source[pattern.range]))
@@ -63,13 +59,12 @@ pub(super) fn match_text(
     }
 
     let if_indent = line_indent(source, stmt.start())?;
-    let unit = indent_unit(&chain.arms, source, if_indent)?;
+    let unit = indent_unit(arms, source, if_indent)?;
     let newline = find_newline(source).map_or("\n", |(_, ending)| ending.as_str());
 
-    let mut text = format!("match {}:{newline}{if_indent}{unit}", chain.subject);
-    for (index, arm) in chain.arms.iter().enumerate() {
-        let end = chain
-            .arms
+    let mut text = format!("match {subject}:{newline}{if_indent}{unit}");
+    for (index, arm) in arms.iter().enumerate() {
+        let end = arms
             .get(index + 1)
             .map_or(stmt.end(), |next| next.header.start());
         let segment = &source[TextRange::new(arm.header.end(), end)];

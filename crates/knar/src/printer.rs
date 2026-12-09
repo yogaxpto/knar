@@ -64,6 +64,46 @@ fn is_fixable(finding: &Finding, unsafe_fixes: bool) -> bool {
         })
 }
 
+/// How many findings have an unsafe fix that stays hidden because `--unsafe-fixes` is off.
+/// The one count behind the text hint and the `--diff` summary.
+pub fn hidden_fixes(findings: &[Finding], unsafe_fixes: bool) -> usize {
+    if unsafe_fixes {
+        return 0;
+    }
+    findings
+        .iter()
+        .filter(|finding| {
+            finding
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.applicability == Applicability::Unsafe)
+        })
+        .count()
+}
+
+/// `fix` or `fixes`, by count.
+fn fixes_noun(count: usize) -> &'static str {
+    if count == 1 { "fix" } else { "fixes" }
+}
+
+/// The stderr line of `--diff`: `fixed` errors the diff fixes, `hidden` more fixes behind
+/// `--unsafe-fixes`. `None` when there is nothing to say.
+pub fn diff_summary(fixed: usize, hidden: usize) -> Option<String> {
+    let plural = if fixed == 1 { "" } else { "s" };
+    match (fixed, hidden) {
+        (0, 0) => None,
+        (_, 0) => Some(format!("Would fix {fixed} error{plural}.")),
+        (0, _) => Some(format!(
+            "No errors would be fixed ({hidden} {} available with `--unsafe-fixes`).",
+            fixes_noun(hidden)
+        )),
+        (_, _) => Some(format!(
+            "Would fix {fixed} error{plural} ({hidden} additional {} available with `--unsafe-fixes`).",
+            fixes_noun(hidden)
+        )),
+    }
+}
+
 fn print_text(out: &mut impl Write, findings: &[Finding], summary: &Summary) -> io::Result<()> {
     if findings.is_empty() && summary.fixed == 0 {
         if !summary.had_errors {
@@ -107,8 +147,19 @@ fn print_text(out: &mut impl Write, findings: &[Finding], summary: &Summary) -> 
     } else {
         writeln!(out, "Found {count} error{plural}.")?;
     }
-    if fixable > 0 {
-        writeln!(out, "[*] {fixable} fixable with the `--fix` option.")?;
+    let hidden = hidden_fixes(findings, summary.unsafe_fixes);
+    let hidden_note = format!(
+        "{hidden} hidden {} can be enabled with the `--unsafe-fixes` option",
+        fixes_noun(hidden)
+    );
+    match (fixable, hidden) {
+        (0, 0) => {}
+        (_, 0) => writeln!(out, "[*] {fixable} fixable with the `--fix` option.")?,
+        (0, _) => writeln!(out, "No fixes available ({hidden_note}).")?,
+        (_, _) => writeln!(
+            out,
+            "[*] {fixable} fixable with the `--fix` option ({hidden_note})."
+        )?,
     }
     Ok(())
 }
@@ -201,6 +252,10 @@ mod tests {
     use crate::check::{Finding, FindingEdit, FindingFix};
 
     const HINT: &str = "[*] 1 fixable with the `--fix` option.\n";
+    const HINT_HIDDEN_ONE: &str = "[*] 1 fixable with the `--fix` option \
+        (1 hidden fix can be enabled with the `--unsafe-fixes` option).\n";
+    const NO_FIXES_ONE: &str = "No fixes available \
+        (1 hidden fix can be enabled with the `--unsafe-fixes` option).\n";
 
     fn at(row: usize, column: usize) -> Location {
         Location { row, column }
@@ -303,7 +358,10 @@ mod tests {
         let report = text(&[rule_finding(Some(fix(Applicability::Unsafe, None)))]);
         assert_eq!(
             report,
-            "a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`\nFound 1 error.\n"
+            format!(
+                "a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`\n\
+                 Found 1 error.\n{NO_FIXES_ONE}"
+            )
         );
     }
 
@@ -381,14 +439,15 @@ mod tests {
     #[test]
     fn text_has_no_hint_when_nothing_is_fixable() {
         let report = text(&[
-            rule_finding(Some(fix(Applicability::Unsafe, None))),
             rule_finding(Some(fix(Applicability::DisplayOnly, None))),
             rule_finding(None),
             syntax_error(),
         ]);
         assert!(!report.contains("fixable"), "{report}");
         assert!(!report.contains("[*]"), "{report}");
-        assert!(report.ends_with("Found 4 errors.\n"), "{report}");
+        assert!(!report.contains("hidden"), "{report}");
+        assert!(!report.contains("No fixes available"), "{report}");
+        assert!(report.ends_with("Found 3 errors.\n"), "{report}");
     }
 
     #[test]
@@ -437,6 +496,209 @@ mod tests {
         assert!(
             report.ends_with("Found 2 errors.\n[*] 2 fixable with the `--fix` option.\n"),
             "{report}"
+        );
+    }
+
+    // Hidden fixes: findings whose unsafe fix needs `--unsafe-fixes`
+
+    fn chain_finding(fix: Option<FindingFix>) -> Finding {
+        Finding {
+            code: Some("KNR002"),
+            message: "Convert `isinstance` chain on `value` to `match`".to_string(),
+            ..rule_finding(fix)
+        }
+    }
+
+    #[test]
+    fn text_hint_names_the_hidden_fix_beside_the_fixable_count() {
+        let report = text(&[
+            chain_finding(Some(fix(Applicability::Safe, None))),
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+        ]);
+        assert_eq!(
+            report,
+            format!(
+                "a.py:1:1: KNR002 [*] Convert `isinstance` chain on `value` to `match`\n\
+                 a.py:1:1: KNR002 Convert `isinstance` chain on `value` to `match`\n\
+                 Found 2 errors.\n{HINT_HIDDEN_ONE}"
+            )
+        );
+    }
+
+    #[test]
+    fn text_hint_says_fixes_in_the_plural_for_several_hidden_fixes() {
+        let report = text(&[
+            chain_finding(Some(fix(Applicability::Safe, None))),
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+        ]);
+        assert!(
+            report.ends_with(
+                "Found 3 errors.\n[*] 1 fixable with the `--fix` option \
+                 (2 hidden fixes can be enabled with the `--unsafe-fixes` option).\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_hint_counts_both_the_fixable_and_the_hidden_findings() {
+        let report = text(&[
+            chain_finding(Some(fix(Applicability::Safe, None))),
+            chain_finding(Some(fix(Applicability::Safe, None))),
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+            chain_finding(Some(fix(Applicability::DisplayOnly, None))),
+            chain_finding(None),
+            syntax_error(),
+        ]);
+        assert!(
+            report.ends_with(
+                "Found 6 errors.\n[*] 2 fixable with the `--fix` option \
+                 (1 hidden fix can be enabled with the `--unsafe-fixes` option).\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_says_no_fixes_available_when_only_unsafe_fixes_exist() {
+        let report = text(&[chain_finding(Some(fix(Applicability::Unsafe, None)))]);
+        assert_eq!(
+            report,
+            format!(
+                "a.py:1:1: KNR002 Convert `isinstance` chain on `value` to `match`\n\
+                 Found 1 error.\n{NO_FIXES_ONE}"
+            )
+        );
+    }
+
+    #[test]
+    fn text_no_fixes_available_says_fixes_in_the_plural_for_several_hidden_fixes() {
+        let report = text(&[
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+        ]);
+        assert!(
+            report.ends_with(
+                "Found 2 errors.\nNo fixes available \
+                 (2 hidden fixes can be enabled with the `--unsafe-fixes` option).\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_no_fixes_available_counts_only_the_unsafe_fixes() {
+        let report = text(&[
+            chain_finding(Some(fix(Applicability::Unsafe, None))),
+            chain_finding(Some(fix(Applicability::DisplayOnly, None))),
+            chain_finding(None),
+            syntax_error(),
+        ]);
+        assert!(
+            report.ends_with(&format!("Found 4 errors.\n{NO_FIXES_ONE}")),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn text_with_unsafe_fixes_enabled_has_no_hidden_count() {
+        let report = text_with(
+            &[
+                chain_finding(Some(fix(Applicability::Safe, None))),
+                chain_finding(Some(fix(Applicability::Unsafe, None))),
+                chain_finding(Some(fix(Applicability::Unsafe, None))),
+            ],
+            unsafe_fixes(),
+        );
+        assert_eq!(
+            report,
+            "a.py:1:1: KNR002 [*] Convert `isinstance` chain on `value` to `match`\n\
+             a.py:1:1: KNR002 [*] Convert `isinstance` chain on `value` to `match`\n\
+             a.py:1:1: KNR002 [*] Convert `isinstance` chain on `value` to `match`\n\
+             Found 3 errors.\n\
+             [*] 3 fixable with the `--fix` option.\n"
+        );
+    }
+
+    #[test]
+    fn text_with_unsafe_fixes_enabled_never_says_no_fixes_available() {
+        let report = text_with(
+            &[
+                chain_finding(Some(fix(Applicability::DisplayOnly, None))),
+                chain_finding(None),
+            ],
+            unsafe_fixes(),
+        );
+        assert_eq!(
+            report,
+            "a.py:1:1: KNR002 Convert `isinstance` chain on `value` to `match`\n\
+             a.py:1:1: KNR002 Convert `isinstance` chain on `value` to `match`\n\
+             Found 2 errors.\n"
+        );
+    }
+
+    #[test]
+    fn fix_summary_is_followed_by_the_hidden_hint_counting_the_remaining_findings() {
+        // One unsafe finding is left after `--fix` fixed two others.
+        let report = text_with(
+            &[chain_finding(Some(fix(Applicability::Unsafe, None)))],
+            fixed(2),
+        );
+        assert_eq!(
+            report,
+            format!(
+                "a.py:1:1: KNR002 Convert `isinstance` chain on `value` to `match`\n\
+                 Found 3 errors (2 fixed, 1 remaining).\n{NO_FIXES_ONE}"
+            )
+        );
+    }
+
+    #[test]
+    fn fix_summary_hint_counts_the_remaining_fixable_and_hidden_findings() {
+        let report = text_with(
+            &[
+                chain_finding(Some(fix(Applicability::Safe, None))),
+                chain_finding(Some(fix(Applicability::Unsafe, None))),
+                chain_finding(Some(fix(Applicability::Unsafe, None))),
+            ],
+            fixed(4),
+        );
+        assert!(
+            report.ends_with(
+                "Found 7 errors (4 fixed, 3 remaining).\n\
+                 [*] 1 fixable with the `--fix` option \
+                 (2 hidden fixes can be enabled with the `--unsafe-fixes` option).\n"
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn fix_summary_with_unsafe_fixes_enabled_has_no_hidden_count() {
+        let summary = Summary {
+            fixed: 1,
+            unsafe_fixes: true,
+            ..Summary::default()
+        };
+        let report = text_with(
+            &[chain_finding(Some(fix(Applicability::Unsafe, None)))],
+            summary,
+        );
+        assert_eq!(
+            report,
+            format!(
+                "a.py:1:1: KNR002 [*] Convert `isinstance` chain on `value` to `match`\n\
+                 Found 2 errors (1 fixed, 1 remaining).\n{HINT}"
+            )
+        );
+    }
+
+    #[test]
+    fn fix_summary_with_everything_fixed_has_no_hidden_hint() {
+        assert_eq!(
+            text_with(&[], fixed(2)),
+            "Found 2 errors (2 fixed, 0 remaining).\n"
         );
     }
 
