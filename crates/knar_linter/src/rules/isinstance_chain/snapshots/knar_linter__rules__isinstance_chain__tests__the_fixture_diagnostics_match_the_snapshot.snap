@@ -57,3 +57,9 @@ expression: "render(FIXTURE, &diagnostics)"
 656:5-656:31 KNR002 no-fix Convert `isinstance` chain on `value` to `match`
 668:5-668:31 KNR002 no-fix Convert `isinstance` chain on `value` to `match`
 680:5-680:31 KNR002 no-fix Convert `isinstance` chain on `value` to `match`
+1096:5-1096:34 KNR002 unsafe Convert `isinstance` chain on `value` to `match`
+1106:5-1106:36 KNR002 unsafe Convert `isinstance` chain on `value` to `match`
+1116:5-1116:35 KNR002 unsafe Convert `isinstance` chain on `value` to `match`
+1126:5-1126:36 KNR002 unsafe Convert `isinstance` chain on `value` to `match`
+1136:5-1136:35 KNR002 unsafe Convert `isinstance` chain on `value` to `match`
+1146:5-1146:35 KNR002 unsafe Convert `isinstance` chain on `value` to `match`

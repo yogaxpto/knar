@@ -6,6 +6,8 @@ input, and knar is shown to keep the chain (or to label its fix Unsafe, applied 
 """
 
 import ast
+import builtins
+import types
 
 import pytest
 from knr002_harness import (
@@ -18,6 +20,7 @@ from knr002_harness import (
     knar_fix,
     module_from_source,
     naive_function,
+    naive_match_source,
     original_module,
     run,
     run_function,
@@ -182,3 +185,157 @@ def test_knar_leaves_a_module_with_a_shadowed_isinstance_as_it_was_even_with_uns
     source, _ = INLINE_MODULES["shadowed_isinstance"]
 
     assert knar_fix(source, unsafe=True) == source
+
+
+# --- Builtins patched through `__builtins__`: inline modules run on a private builtins copy ---
+
+# The chain is the same in every module: three `isinstance` arms on `int`, `str`, `float` and an
+# else. Each module patches a builtin through `__builtins__` (directly or through an alias), and
+# each pairs with an input on which the naive `match` answers differently from the chain.
+BUILTINS_CHAIN = """\
+
+
+def classify(value):
+    if isinstance(value, int):
+        return "int"
+    elif isinstance(value, str):
+        return "str"
+    elif isinstance(value, float):
+        return "float"
+    else:
+        return "other"
+"""
+
+# `int` replaced by a tuple: the chain still answers, while `case int():` raises `TypeError` since
+# `int` is no longer a class. knar must label the fix Unsafe (one builtin name bound).
+PATCHED_INT_MODULES = {
+    "builtins_subscript_int": (
+        '__builtins__["int"] = (bool, str)\n' + BUILTINS_CHAIN,
+        True,
+    ),
+    "builtins_alias_subscript_int": (
+        'namespace = __builtins__\nnamespace["int"] = (bool, str)\n' + BUILTINS_CHAIN,
+        True,
+    ),
+}
+
+# `isinstance` replaced: the chain calls the fake, while `case` runs the built-in check. knar must
+# apply no fix at all (DisplayOnly), even with `--unsafe-fixes`.
+PATCHED_ISINSTANCE_MODULES = {
+    "builtins_rebound_to_a_new_dict": (
+        "import builtins\n"
+        '__builtins__ = {**vars(builtins), "isinstance": lambda value, cls: cls is float}\n'
+        + BUILTINS_CHAIN,
+        1,
+    ),
+    "builtins_subscript_isinstance": (
+        '__builtins__["isinstance"] = lambda value, cls: cls is float\n' + BUILTINS_CHAIN,
+        1,
+    ),
+}
+
+PATCHED_MODULES = {**PATCHED_INT_MODULES, **PATCHED_ISINSTANCE_MODULES}
+
+# The real builtins these modules patch, taken before any of them runs.
+REAL_BUILTINS = {name: vars(builtins)[name] for name in ("int", "str", "float", "isinstance")}
+
+
+def isolated_module(source, name):
+    """Run `source` as module `name` whose `__builtins__` is a private copy of the builtins dict.
+
+    `module_from_source` imports the text, so its `__builtins__` would be the real builtins dict and
+    `__builtins__["int"] = ...` would patch the builtins of the whole pytest process. Here a store
+    reaches only the copy, and a rebinding of `__builtins__` only this module.
+    """
+    module = types.ModuleType(name)
+    module.__dict__["__builtins__"] = dict(vars(builtins))
+    exec(compile(source, f"<{name}>", "exec"), module.__dict__)  # noqa: S102 - test input
+    return module
+
+
+def isolated_naive_function(source, name):
+    """`naive_function("classify", source)`, run on a private builtins copy like `isolated_module`."""
+    namespace = {"__name__": name, "__builtins__": dict(vars(builtins))}
+    exec(compile(source, f"<{name}>", "exec"), namespace)  # noqa: S102 - test input
+    naive = naive_match_source("classify", source)
+    exec(compile(naive, f"<naive {name}>", "exec"), namespace)  # noqa: S102 - test input
+    return namespace["classify"]
+
+
+def assert_real_builtins_intact():
+    for name, value in REAL_BUILTINS.items():
+        assert vars(builtins)[name] is value, f"builtins.{name} was patched by a test module"
+
+
+def patched_outcomes(label):
+    source, value = PATCHED_MODULES[label]
+    module = isolated_module(source, f"knr002_patched_{label}")
+    chain = run(module, "classify", (value,))
+    naive = run_function(isolated_naive_function(source, f"knr002_naive_{label}"), module, (value,))
+    assert_real_builtins_intact()
+    return chain, naive
+
+
+@pytest.mark.parametrize("label", PATCHED_MODULES)
+def test_a_patched_builtins_module_runs_on_a_private_copy_of_the_builtins(label):
+    source, _ = PATCHED_MODULES[label]
+
+    module = isolated_module(source, f"knr002_isolation_{label}")
+
+    assert module.__dict__["__builtins__"] is not vars(builtins)
+    assert_real_builtins_intact()
+
+
+@pytest.mark.parametrize("label", PATCHED_INT_MODULES)
+def test_a_mechanical_match_raises_where_the_chain_on_a_patched_int_answers(label):
+    chain, naive = patched_outcomes(label)
+
+    assert chain.raised is None
+    assert chain.returned == repr("int")
+    assert naive.raised is not None
+    assert naive.raised[0] == "TypeError"
+
+
+@pytest.mark.parametrize("label", PATCHED_ISINSTANCE_MODULES)
+def test_a_mechanical_match_answers_differently_from_the_chain_on_a_patched_isinstance(label):
+    chain, naive = patched_outcomes(label)
+
+    assert chain.returned == repr("float")
+    assert naive.returned == repr("int")
+
+
+@pytest.mark.parametrize("label", PATCHED_INT_MODULES)
+def test_knar_labels_the_chain_on_a_patched_int_unsafe(label):
+    source, _ = PATCHED_INT_MODULES[label]
+
+    diagnostics = knar_diagnostics(source)
+
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["fix"] is not None
+    assert diagnostics[0]["fix"]["applicability"] == "unsafe"
+
+
+@pytest.mark.parametrize("label", PATCHED_INT_MODULES)
+def test_knar_leaves_a_module_with_a_patched_int_as_it_was_without_unsafe_fixes(label):
+    source, _ = PATCHED_INT_MODULES[label]
+
+    assert knar_fix(source) == source
+
+
+@pytest.mark.parametrize("label", PATCHED_ISINSTANCE_MODULES)
+def test_knar_gives_the_chain_on_a_patched_isinstance_a_display_only_fix(label):
+    source, _ = PATCHED_ISINSTANCE_MODULES[label]
+
+    diagnostics = knar_diagnostics(source)
+
+    assert len(diagnostics) == 1
+    assert diagnostics[0]["fix"] is not None
+    assert diagnostics[0]["fix"]["applicability"] == "display-only"
+
+
+@pytest.mark.parametrize("unsafe", [False, True], ids=["fix", "unsafe_fixes"])
+@pytest.mark.parametrize("label", PATCHED_ISINSTANCE_MODULES)
+def test_knar_leaves_a_module_with_a_patched_isinstance_as_it_was(label, unsafe):
+    source, _ = PATCHED_ISINSTANCE_MODULES[label]
+
+    assert knar_fix(source, unsafe=unsafe) == source

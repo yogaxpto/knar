@@ -1,12 +1,12 @@
 """Cases for KNR002 (isinstance-chain-to-match).
 
-The line directly above the `if` of a chain says what knar does with it:
-`# expect: KNR002` means the chain is reported, `# ok: <reason>` means it is not.
-Every case is a top-level function; its arms return distinct values.
+The line directly above the `if` of a chain says what knar does with it: `# expect: KNR002` means
+the chain is reported, `# ok: <reason>` means it is not. Every case is a top-level function; its
+arms return distinct values.
 
 The module binds no `isinstance`, has no star import and binds only one builtin type name,
-`frozenset`, which only the shadowed-builtin case uses. Which fix a reported chain gets (safe,
-unsafe, display-only or none) is told by the section it sits in.
+`frozenset`, which only the shadowed-builtin case uses. Uncalled functions patch `builtins` under
+six class names only (last section). The section a chain sits in tells which fix it gets.
 """
 
 import builtins
@@ -1035,3 +1035,117 @@ def isinstance_or_equality_in_one_condition(value):
         return "str"
     elif isinstance(value, float):
         return "float"
+
+
+# Reported, unsafe fix: a class of the module that a store on `builtins` also binds. Each store sits
+# in a function nothing calls, so nothing runs on import.
+
+
+class Square:
+    pass
+
+
+class Triangle:
+    pass
+
+
+class Hexagon:
+    pass
+
+
+class Pentagon:
+    pass
+
+
+class Rhombus:
+    pass
+
+
+class Ellipse:
+    pass
+
+
+def patch_through_the_builtins_dict():
+    __builtins__["Square"] = None
+
+
+def patch_through_the_module_dict():
+    builtins.__dict__["Triangle"] = None
+
+
+def patch_through_vars():
+    vars(builtins)["Hexagon"] = None
+
+
+def patch_through_an_alias_attribute():
+    alias = builtins
+    alias.Pentagon = None
+
+
+def patch_through_an_alias_namespace():
+    namespace = vars(builtins)
+    namespace["Rhombus"] = None
+
+
+def patch_through_setattr():
+    setattr(builtins, "Ellipse", None)
+
+
+def class_named_in_a_builtins_dict_store(value):
+    # expect: KNR002
+    if isinstance(value, Square):
+        return "square"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
+
+
+def class_named_in_a_module_dict_store(value):
+    # expect: KNR002
+    if isinstance(value, Triangle):
+        return "triangle"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
+
+
+def class_named_in_a_vars_store(value):
+    # expect: KNR002
+    if isinstance(value, Hexagon):
+        return "hexagon"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
+
+
+def class_named_in_an_alias_attribute_store(value):
+    # expect: KNR002
+    if isinstance(value, Pentagon):
+        return "pentagon"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
+
+
+def class_named_in_an_alias_namespace_store(value):
+    # expect: KNR002
+    if isinstance(value, Rhombus):
+        return "rhombus"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
+
+
+def class_named_in_a_setattr_call(value):
+    # expect: KNR002
+    if isinstance(value, Ellipse):
+        return "ellipse"
+    elif isinstance(value, str):
+        return "str"
+    else:
+        return "other"
