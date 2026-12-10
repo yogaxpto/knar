@@ -59,12 +59,13 @@ jobs:
 
   # KNR001's dict dispatch fix (the form for targets 3.8 and 3.9) must keep the behaviour of the
   # chain it rewrites, and the harness behind it must itself run on those interpreters. Only the
-  # dispatch tests run here; the match tests need 3.10. Pinned to ubuntu-24.04: setup-python
-  # has no 3.8 or 3.9 build for ubuntu-26.04 (ubuntu-latest), and 24.04 has both. pytest 8 and
-  # hypothesis 6.113 are the last releases that install on 3.8.
+  # dispatch tests run here; the match tests need 3.10. The interpreters come from uv
+  # (python-build-standalone), not setup-python, whose builds of end-of-life versions follow the
+  # runner image (3.8 and 3.9 have none for ubuntu-26.04). pytest 8 and hypothesis 6.113 are the
+  # last releases that install on 3.8; ruff runs the SIM116 overlap test (same pin as the ruff job).
   differential-dispatch:
     name: differential-dispatch (${{ matrix.python }})
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -73,12 +74,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p knar
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python }}
-      # ruff runs the SIM116 overlap test; without it that test skips. Same pin as the ruff job.
-      - run: python -m pip install "pytest>=8,<9" "hypothesis>=6.100,<6.114" ruff==0.17.6
-      - run: python -m pytest -q tests/differential/test_knr001_dispatch_*.py
+      - uses: astral-sh/setup-uv@v10
+      - run: uv python install ${{ matrix.python }}
+      - run: >-
+          uv run --no-project --python ${{ matrix.python }}
+          --with "pytest>=8,<9" --with "hypothesis>=6.100,<6.114" --with ruff==0.17.6
+          python -m pytest -q tests/differential/test_knr001_dispatch_*.py
         env:
           KNAR_BIN: target/debug/knar
 
