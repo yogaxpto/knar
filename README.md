@@ -61,6 +61,23 @@ min-branches = 2
 
 On the command line, `--target-version`, `--select`, `--ignore` and `--extend-select` override the config like Ruff's options of the same names, and `--force-exclude` skips files named on the command line that the config excludes (for pre-commit). Every key and the default exclude list are in [the build guide, section 7](knar-build-guide.md#7-cli-and-configuration).
 
+### Suppressing findings
+
+knar reads Ruff-style suppression comments. A suppressed finding is not reported, not counted and not fixed.
+
+```python
+if status == 200:  # noqa: KNR001
+    ...
+elif status == 404:
+    ...
+```
+
+- `# noqa: KNR001, KNR002` goes on the line where the finding starts (for a chain, the `if` line). Other tools' codes may share the list, and a bare `# noqa` covers every rule on its line.
+- `# knar: ignore[KNR001]` does the same.
+- `# knar: noqa` on a line of its own silences the whole file; `# knar: noqa: KNR001` silences only that rule in the file.
+
+Syntax errors are always reported.
+
 ## License
 
 MIT
