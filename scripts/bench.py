@@ -9,7 +9,7 @@
 
 The corpora are pinned in `tests/bench/corpus.toml` and cached under `$KNAR_BENCH_CACHE` (by
 default `~/.cache/knar-bench`). Each corpus is timed with hyperfine: the knar build of the working
-tree, knar built from the baseline ref in a git worktree, and Ruff 0.17.6 on the rules knar
+tree, knar built from the baseline ref (its source exported with `git archive` into the cache), and Ruff 0.17.6 on the rules knar
 overlaps. The result is a markdown report; exit code 1 means `--max-ratio` was exceeded, 2 a setup
 error.
 """
@@ -27,6 +27,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,7 +70,6 @@ class Row:
     findings: int
     mean: float
     stddev: float
-    errors: int = 0  # files the tool reported it could not read
 
 
 @dataclass(frozen=True)
@@ -180,14 +180,6 @@ def count_findings(json_text: str) -> int:
     raise ValueError("expected a JSON array of findings")
 
 
-READ_ERROR_PREFIX = "error: Failed to read "
-
-
-def count_read_errors(stderr_text: str) -> int:
-    """Lines of knar's stderr that report a file it could not read."""
-    return sum(line.startswith(READ_ERROR_PREFIX) for line in stderr_text.splitlines())
-
-
 def ratio(mean: float, baseline_mean: float) -> float:
     if baseline_mean <= 0:
         raise ValueError(f"baseline mean must be positive, got {baseline_mean}")
@@ -207,7 +199,7 @@ def ruff_label() -> str:
 
 
 def render_section(result: CorpusResult, baseline_ref: str, baseline_hash: str) -> str:
-    """The markdown section of one corpus: heading, pin, three-row table, read-error notes."""
+    """The markdown section of one corpus: heading, pin and three-row table."""
     corpus = result.corpus
     heading = f"### {corpus.name} {corpus.tag}"
     if corpus.subdir:
@@ -224,14 +216,6 @@ def render_section(result: CorpusResult, baseline_ref: str, baseline_hash: str) 
         times = format_time(row.mean, row.stddev)
         relative = ratio(row.mean, result.baseline.mean)
         lines.append(f"| {row.tool} | {row.files} | {row.findings} | {times} | {relative:.2f}x |")
-    notes = [
-        f"- {row.tool} could not read {row.errors} {'file' if row.errors == 1 else 'files'} "
-        "(exit 2); the other files are timed and counted."
-        for row in (result.knar, result.baseline, result.ruff)
-        if row.errors
-    ]
-    if notes:
-        lines += ["", *notes]
     return "\n".join(lines) + "\n"
 
 
@@ -468,33 +452,70 @@ def resolve_baseline(ref: str) -> tuple[str, str]:
     return full, git("rev-parse", "--short", full, cwd=REPO_ROOT)
 
 
-def ensure_baseline_worktree(full_hash: str) -> Path:
-    """A worktree of `full_hash` under the cache, recreated when the folder is stale.
+SOURCE_MARKER = ".knar-bench-source"
 
-    A cache restored on a fresh clone holds a folder whose `.git` points to a gitdir that no
-    longer exists: it is reused only when `git rev-parse HEAD` inside it gives the hash.
-    """
-    folder = cache_root() / "baseline" / full_hash
-    if folder.is_dir():
-        try:
-            if git("rev-parse", "HEAD", cwd=folder) == full_hash:
-                return folder
-        except BenchError:
-            pass
-    git("worktree", "prune", cwd=REPO_ROOT)
-    if folder.exists():
+
+def _remove_folder(folder: Path) -> None:
+    if folder.is_symlink() or folder.is_file():
+        folder.unlink()
+    elif folder.exists():
         shutil.rmtree(folder)
-    folder.parent.mkdir(parents=True, exist_ok=True)
-    git("worktree", "add", "--detach", str(folder), full_hash, cwd=REPO_ROOT)
+
+
+def export_baseline(repo: Path, full_hash: str, folder: Path) -> Path:
+    """The source of `full_hash` exported into `folder`, with no git worktree registered.
+
+    A folder left as a worktree by an earlier version of this script is unregistered first.
+    A folder whose marker file holds `full_hash` is reused as is; any other is refilled from
+    `git archive`, the marker written last so an interrupted export is redone.
+    """
+    if (folder / ".git").exists() or (folder / ".git").is_symlink():
+        try:
+            git("worktree", "remove", "--force", str(folder), cwd=repo)
+        except BenchError:
+            _remove_folder(folder)
+        git("worktree", "prune", cwd=repo)
+    marker = folder / SOURCE_MARKER
+    try:
+        if marker.is_file() and marker.read_text(encoding="utf-8").strip() == full_hash:
+            return folder
+    except OSError:
+        pass
+    _remove_folder(folder)
+    folder.mkdir(parents=True)
+    with tempfile.TemporaryFile() as archive:
+        try:
+            proc = subprocess.run(
+                ["git", "archive", "--format=tar", full_hash],
+                cwd=repo,
+                stdout=archive,
+                stderr=subprocess.PIPE,
+                timeout=GIT_TIMEOUT,
+                check=False,
+            )
+        except FileNotFoundError:
+            raise BenchError("`git` not found on PATH") from None
+        except subprocess.TimeoutExpired:
+            raise BenchError("`git archive` timed out") from None
+        if proc.returncode != 0:
+            detail = proc.stderr.decode(errors="replace").strip().splitlines()[-1:] or [""]
+            raise BenchError(f"`git archive {full_hash[:12]}` failed: {detail[0]}")
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode="r:") as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(folder, filter="data")
+            else:
+                tar.extractall(folder)  # our own repository's archive, before Python 3.11.4
+    marker.write_text(full_hash + "\n", encoding="utf-8")
     return folder
 
 
 def build_baseline(full_hash: str) -> Path:
     """The release binary of knar built from the baseline commit."""
-    worktree = ensure_baseline_worktree(full_hash)
+    source = export_baseline(REPO_ROOT, full_hash, cache_root() / "baseline" / full_hash)
     target = cache_root() / "baseline-target"
     log(f"building the baseline knar ({full_hash[:7]})")
-    cargo_build(worktree, env={**os.environ, "CARGO_TARGET_DIR": str(target)})
+    cargo_build(source, env={**os.environ, "CARGO_TARGET_DIR": str(target)})
     return target / "release" / "knar"
 
 
@@ -503,11 +524,10 @@ def time_commands(
     commands: list[tuple[str, list[str]]],
     warmup: int,
     min_runs: int,
-    exit_2_ok: frozenset[str] = frozenset(),
 ) -> list[Timing]:
-    """One hyperfine run over `commands` (label, argv); lint exit code 1 is expected.
+    """One hyperfine run over `commands` (label, argv); exit codes 0 and 1 are accepted.
 
-    Exit code 2 is accepted for the labels in `exit_2_ok` only (knar's unreadable files).
+    Any other exit code of a timed run is a `BenchError`.
     """
     with tempfile.TemporaryDirectory() as tmp:
         export = Path(tmp) / "hyperfine.json"
@@ -519,28 +539,22 @@ def time_commands(
         data = json.loads(export.read_text(encoding="utf-8"))
     timings = parse_hyperfine(data)
     for timing in timings:
-        allowed = (0, 1, 2) if timing.command in exit_2_ok else (0, 1)
-        if any(code not in allowed for code in timing.exit_codes):
+        if any(code not in (0, 1) for code in timing.exit_codes):
             raise BenchError(f"`{timing.command}` exited with an error while being timed")
     return timings
 
 
-def lint_once(label: str, argv: list[str], *, read_errors_ok: bool) -> tuple[int, int]:
-    """Run a linter once, untimed: (findings, files it could not read).
-
-    Exit code 2 is accepted only with `read_errors_ok`, when stdout is still a JSON array and
-    stderr reports at least one unreadable file.
-    """
+def lint_once(label: str, argv: list[str]) -> int:
+    """Run a linter once, untimed, and return its findings; exit codes 0 and 1 are accepted."""
     try:
         proc = subprocess.run(argv, text=True, capture_output=True, check=False)
     except FileNotFoundError:
         raise BenchError(f"`{argv[0]}` not found on PATH") from None
-    errors = count_read_errors(proc.stderr) if read_errors_ok else 0
-    if proc.returncode not in (0, 1) and not (proc.returncode == 2 and errors > 0):
+    if proc.returncode not in (0, 1):
         detail = proc.stderr.strip().splitlines()[-1:] or [""]
         raise BenchError(f"`{label}` failed (exit {proc.returncode}): {detail[0]}")
     try:
-        return count_findings(proc.stdout), errors
+        return count_findings(proc.stdout)
     except ValueError as error:
         raise BenchError(f"`{label}` printed no JSON array: {error}") from None
 
@@ -557,17 +571,14 @@ def measure(
     log(f"counting findings in {corpus.name}")
     names = ("knar", "baseline", "ruff")
     counted = {
-        "knar": lint_once(*tools["knar"], read_errors_ok=True),
-        "baseline": lint_once(*tools["baseline"], read_errors_ok=True),
-        "ruff": lint_once(tools["ruff"][0], ruff_findings_argv, read_errors_ok=False),
+        "knar": lint_once(*tools["knar"]),
+        "baseline": lint_once(*tools["baseline"]),
+        "ruff": lint_once(tools["ruff"][0], ruff_findings_argv),
     }
-    exit_2_ok = frozenset(tools[n][0] for n in ("knar", "baseline") if counted[n][1] > 0)
     log(f"timing {corpus.name}")
-    timings = time_commands(
-        hyperfine, [tools[n] for n in names], args.warmup, args.min_runs, exit_2_ok
-    )
+    timings = time_commands(hyperfine, [tools[n] for n in names], args.warmup, args.min_runs)
     rows = {
-        name: Row(tools[name][0], files, counted[name][0], t.mean, t.stddev, counted[name][1])
+        name: Row(tools[name][0], files, counted[name], t.mean, t.stddev)
         for name, t in zip(names, timings, strict=True)
     }
     return CorpusResult(corpus, rows["knar"], rows["baseline"], rows["ruff"])

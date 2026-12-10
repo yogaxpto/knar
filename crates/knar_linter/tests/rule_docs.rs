@@ -1,4 +1,7 @@
 //! The rule docs embedded in the binary are the pages of `docs/rules/`, and every rule has one.
+//!
+//! The crate embeds them from its own mirror `crates/knar_linter/rule_docs/` (a packaged crate cannot
+//! reach files outside its folder); `docs/rules/` stays canonical and the mirror is a byte-identical copy.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -9,6 +12,31 @@ use knar_linter::{FixAvailability, Rule};
 /// `docs/rules/` at the repository root.
 fn docs_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/rules")
+}
+
+/// `crates/knar_linter/rule_docs/`: the crate's own copy of `docs/rules/`, embedded by `Rule::docs()`.
+fn mirror_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("rule_docs")
+}
+
+/// The names of every file in the mirror folder; an empty set when the folder does not exist.
+fn mirror_file_names() -> BTreeSet<String> {
+    let dir = mirror_dir();
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return BTreeSet::new();
+    };
+    entries
+        .map(|entry| entry.expect("a readable directory entry"))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// The file names `<CODE>.md` of every registered rule.
+fn expected_mirror_file_names() -> BTreeSet<String> {
+    Rule::all()
+        .iter()
+        .map(|rule| format!("{}.md", rule.code().as_str()))
+        .collect()
 }
 
 /// The file stems of every `*.md` page in `docs/rules/`.
@@ -89,6 +117,85 @@ fn every_docs_page_belongs_to_a_registered_rule() {
         "pages in docs/rules/ whose stem is not a registered rule code: {}",
         orphans.join(", ")
     );
+}
+
+#[test]
+fn the_mirror_holds_a_page_for_every_registered_rule() {
+    let present = mirror_file_names();
+    let missing: Vec<String> = expected_mirror_file_names()
+        .into_iter()
+        .filter(|name| !present.contains(name))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "rule docs missing from the crate's mirror: {}",
+        missing
+            .iter()
+            .map(|name| format!("copy docs/rules/{name} to crates/knar_linter/rule_docs/{name}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+}
+
+#[test]
+fn the_mirror_holds_nothing_but_the_registered_rules_pages() {
+    let expected = expected_mirror_file_names();
+    let extra: Vec<String> = mirror_file_names()
+        .into_iter()
+        .filter(|name| !expected.contains(name))
+        .collect();
+    assert!(
+        extra.is_empty(),
+        "files in crates/knar_linter/rule_docs/ that are not `<CODE>.md` of a registered rule \
+         (delete them, or add the rule): {}",
+        extra.join(", ")
+    );
+}
+
+#[test]
+fn every_mirror_page_is_byte_identical_to_its_docs_page() {
+    let mut problems = Vec::new();
+    for name in expected_mirror_file_names() {
+        let canonical = docs_dir().join(&name);
+        let mirror = mirror_dir().join(&name);
+        let canonical_bytes = fs::read(&canonical)
+            .unwrap_or_else(|error| panic!("cannot read {}: {error}", canonical.display()));
+        match fs::read(&mirror) {
+            Ok(bytes) if bytes == canonical_bytes => {}
+            Ok(_) => problems.push(format!(
+                "crates/knar_linter/rule_docs/{name} differs from docs/rules/{name}: \
+                 copy docs/rules/{name} to crates/knar_linter/rule_docs/{name}"
+            )),
+            Err(error) => problems.push(format!(
+                "cannot read crates/knar_linter/rule_docs/{name} ({error}): \
+                 copy docs/rules/{name} to crates/knar_linter/rule_docs/{name}"
+            )),
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn every_rule_embeds_its_mirror_page_exactly() {
+    for rule in Rule::all() {
+        let code = rule.code();
+        let path = mirror_dir().join(format!("{}.md", code.as_str()));
+        let on_disk = fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!(
+                "cannot read {} ({error}): copy docs/rules/{code}.md to \
+                 crates/knar_linter/rule_docs/{code}.md",
+                path.display(),
+                code = code.as_str()
+            )
+        });
+        assert_eq!(
+            rule.docs(),
+            on_disk,
+            "the embedded docs of {} differ from {}",
+            code.as_str(),
+            path.display()
+        );
+    }
 }
 
 #[test]

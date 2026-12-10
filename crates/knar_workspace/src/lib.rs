@@ -66,11 +66,12 @@ pub fn discover(paths: &[PathBuf]) -> Result<Discovered, DiscoveryError> {
 /// Finds the Python files (`*.py`, `*.pyi`) under `paths`; empty `paths` means `["."]`.
 ///
 /// A file given explicitly is always included, unless `force_exclude` is set and it is excluded by
-/// the `exclude` / `extend-exclude` of its configuration, hidden (its name, or a directory between
-/// it and the directory of its configuration), or matched by a `.gitignore` or `.ignore` file in its
-/// directory or above, by the `.git/info/exclude` of a repository above it, or by the global
-/// gitignore, also outside a git repository. Such files are listed in
-/// [`Discovered::excluded`].
+/// the `exclude` / `extend-exclude` of its configuration, or it, or a directory above it, is one a
+/// walk would skip: hidden, matched by a `.gitignore` or `.ignore` file, by the `.git/info/exclude`
+/// of a repository (also a linked worktree's), or by the global gitignore, also outside a git
+/// repository, or excluded by the configuration governing its parent. The directories above it
+/// count up to the current directory when the file is under it, else up to its git root, else up to
+/// the filesystem root. Such files are listed in [`Discovered::excluded`].
 ///
 /// A directory is walked honouring `.gitignore` and `.ignore` files (also outside a git
 /// repository), skipping hidden entries below it and the entries that `exclude` / `extend-exclude`
@@ -172,31 +173,54 @@ fn is_walk_excluded(resolver: &Resolver, entry: &ignore::DirEntry) -> bool {
     }
 }
 
-/// Whether `--force-exclude` skips the file `path` given on the command line.
+/// Whether `--force-exclude` skips the file `path` given on the command line: its own
+/// configuration excludes it, or it, or a directory above it, is one a walk would skip.
+///
+/// The directories looked at are those below the current directory when the file is under it,
+/// otherwise those below the git root of the file, otherwise all of them. Each is skipped when it
+/// is hidden, when the ignore files ignore it, or when the configuration governing its parent
+/// directory excludes it. Where no configuration file governs, the default names count only below
+/// the current directory, as in a walk started there.
 fn is_force_excluded(path: &Path, resolver: &Resolver, ignore_files: &mut IgnoreFiles) -> bool {
     let Ok(path) = config::absolute(path) else {
         return false;
     };
-    let config = path.parent().and_then(|dir| resolver.resolve(dir).ok());
-    let excluded = match &config {
+    let own_config = path.parent().and_then(|dir| resolver.resolve(dir).ok());
+    let excluded = match &own_config {
         Some(config) => config.is_excluded(&path, false),
         None => project::excluded_by_default_names(&path),
     };
     if excluded {
         return true;
     }
-    let cwd = std::env::current_dir().ok();
-    let base = config
-        .as_ref()
-        .and_then(|config| config.path())
-        .and_then(Path::parent)
-        .or(cwd.as_deref());
-    project::below(&path, base).into_iter().any(|part| {
-        let hidden = part
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
-        hidden || ignore_files.ignores(part, part != path)
-    })
+    let cwd = std::env::current_dir()
+        .ok()
+        .filter(|cwd| path.starts_with(cwd));
+    let under_cwd = cwd.is_some();
+    let base = match cwd {
+        Some(cwd) => Some(cwd),
+        None => path
+            .ancestors()
+            .skip(1)
+            .find(|dir| dir.join(".git").exists())
+            .or_else(|| path.ancestors().last())
+            .map(Path::to_path_buf),
+    };
+    project::below(&path, base.as_deref())
+        .into_iter()
+        .any(|part| {
+            let is_dir = part != path;
+            let hidden = part
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+            let configured = part
+                .parent()
+                .and_then(|dir| resolver.resolve(dir).ok())
+                .is_some_and(|config| {
+                    (under_cwd || config.path().is_some()) && config.excludes_entry(part, is_dir)
+                });
+            hidden || configured || ignore_files.ignores(part, is_dir)
+        })
 }
 
 /// The ignore files of directories, read once, and the global gitignore.
@@ -235,15 +259,36 @@ impl IgnoreFiles {
 /// The matchers of `.ignore`, `.gitignore` and `.git/info/exclude` in `dir`, each rooted at `dir`.
 fn directory_matchers(dir: &Path) -> [Gitignore; 3] {
     let mut exclude = GitignoreBuilder::new(dir);
-    if dir.join(".git").is_dir() {
+    if let Some(file) = git_exclude_file(dir) {
         // A missing or unreadable exclude file leaves the matcher empty.
-        let _ = exclude.add(dir.join(".git/info/exclude"));
+        let _ = exclude.add(file);
     }
     [
         Gitignore::new(dir.join(".ignore")).0,
         Gitignore::new(dir.join(".gitignore")).0,
         exclude.build().unwrap_or_else(|_| Gitignore::empty()),
     ]
+}
+
+/// The `info/exclude` file of the git repository whose working tree is `dir`, if `dir` is one.
+///
+/// `.git` is a directory, or in a linked worktree a file `gitdir: <path>` (absolute, or relative
+/// to `dir`). That git directory may hold a `commondir` file naming the directory shared by all
+/// worktrees (absolute, or relative to the git directory), which then holds `info/exclude`.
+fn git_exclude_file(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let content = fs::read_to_string(&dot_git).ok()?;
+        let target = content.lines().next()?.strip_prefix("gitdir:")?.trim();
+        dir.join(target)
+    };
+    let common_dir = fs::read_to_string(git_dir.join("commondir"))
+        .ok()
+        .and_then(|content| content.lines().next().map(|line| git_dir.join(line.trim())))
+        .unwrap_or(git_dir);
+    Some(common_dir.join("info/exclude"))
 }
 
 /// Whether the walk entry is a regular file, or a symlink to one.

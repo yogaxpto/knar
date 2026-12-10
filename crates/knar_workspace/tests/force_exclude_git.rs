@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use knar_workspace::{Discovered, Resolver, discover_with};
 use tempfile::TempDir;
@@ -132,4 +133,121 @@ fn force_exclude_keeps_a_named_file_below_a_build_directory_without_a_config() {
     assert_eq!(discovered.files, vec![file]);
     assert!(discovered.excluded.is_empty(), "{:?}", discovered.excluded);
     assert!(discovered.errors.is_empty(), "{:?}", discovered.errors);
+}
+
+// Linked worktrees: `.git` is a file and `info/exclude` lives in the common directory
+
+/// Runs `git` in `dir` without the user's or the system's configuration; fails the test on error.
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A real repository `main` with one commit, its `.git/info/exclude` set to `exclude`, and a linked
+/// worktree `wt` beside it. Returns `(main, wt)`.
+fn repository_with_worktree(tmp: &Path, exclude: &str) -> (PathBuf, PathBuf) {
+    let main = tmp.join("main");
+    let worktree = tmp.join("wt");
+    fs::create_dir_all(&main).expect("create the repository directory");
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    git(&main, &["worktree", "add", "-q", "-b", "linked", "../wt"]);
+    write(&main, ".git/info/exclude", exclude);
+    (main, worktree)
+}
+
+#[test]
+fn a_walk_of_a_worktree_skips_the_entries_matched_by_the_common_info_exclude() {
+    let tmp = project();
+    let (_, worktree) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    let keep = write(&worktree, "keep.py", "");
+    write(&worktree, "generated.py", "");
+    write(&worktree, "skipdir/a.py", "");
+
+    let discovered = run(std::slice::from_ref(&worktree), false);
+    assert_eq!(discovered.files, vec![keep]);
+}
+
+#[test]
+fn force_exclude_drops_named_files_matched_by_the_common_info_exclude_in_a_worktree() {
+    let tmp = project();
+    let (_, worktree) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    let generated = write(&worktree, "generated.py", "");
+    let in_dir = write(&worktree, "skipdir/a.py", "");
+    let keep = write(&worktree, "keep.py", "");
+
+    let discovered = run(&[generated.clone(), in_dir.clone(), keep.clone()], true);
+    assert_eq!(discovered.files, vec![keep]);
+    let mut excluded = vec![generated, in_dir];
+    excluded.sort();
+    assert_eq!(discovered.excluded, excluded);
+    assert!(discovered.errors.is_empty(), "{:?}", discovered.errors);
+}
+
+#[test]
+fn named_files_matched_by_the_common_info_exclude_are_found_in_a_worktree_without_force_exclude() {
+    let tmp = project();
+    let (_, worktree) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    let generated = write(&worktree, "generated.py", "");
+    let in_dir = write(&worktree, "skipdir/a.py", "");
+
+    let discovered = run(&[generated.clone(), in_dir.clone()], false);
+    let mut expected = vec![generated, in_dir];
+    expected.sort();
+    assert_eq!(discovered.files, expected);
+    assert!(discovered.excluded.is_empty(), "{:?}", discovered.excluded);
+}
+
+#[test]
+fn force_exclude_keeps_a_named_file_in_a_worktree_that_the_common_info_exclude_does_not_match() {
+    let tmp = project();
+    let (_, worktree) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    let keep = write(&worktree, "pkg/keep.py", "");
+    let near_miss = write(&worktree, "generated_ok.py", "");
+
+    let discovered = run(&[keep.clone(), near_miss.clone()], true);
+    let mut expected = vec![keep, near_miss];
+    expected.sort();
+    assert_eq!(discovered.files, expected);
+    assert!(discovered.excluded.is_empty(), "{:?}", discovered.excluded);
+}
+
+#[test]
+fn force_exclude_follows_a_relative_gitdir_of_a_worktree() {
+    let tmp = project();
+    let (_, worktree) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    write(&worktree, ".git", "gitdir: ../main/.git/worktrees/wt\n");
+    let generated = write(&worktree, "generated.py", "");
+    let in_dir = write(&worktree, "skipdir/a.py", "");
+    let keep = write(&worktree, "keep.py", "");
+
+    let discovered = run(&[generated.clone(), in_dir.clone(), keep.clone()], true);
+    assert_eq!(discovered.files, vec![keep]);
+    let mut excluded = vec![generated, in_dir];
+    excluded.sort();
+    assert_eq!(discovered.excluded, excluded);
+}
+
+#[test]
+fn force_exclude_still_honours_the_info_exclude_of_the_main_checkout_of_a_worktree_repository() {
+    let tmp = project();
+    let (main, _) = repository_with_worktree(tmp.path(), "generated.py\nskipdir/\n");
+    let generated = write(&main, "generated.py", "");
+    let keep = write(&main, "keep.py", "");
+
+    let discovered = run(&[generated.clone(), keep.clone()], true);
+    assert_eq!(discovered.files, vec![keep]);
+    assert_eq!(discovered.excluded, vec![generated]);
 }

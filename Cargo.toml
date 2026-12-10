@@ -13,6 +13,13 @@ repository = "https://github.com/yogaxpto/knar"
 # A dependency (internal crates included) is added by the change that first uses it:
 # Cargo warns on unused ones. The planned set is in knar-build-guide.md §2-3.
 
+# The workspace's own crates: a path for the build and the workspace version for `cargo publish`
+# (crates.io refuses a path dependency without one). Bump these with workspace.package.version.
+knar_python = { path = "crates/knar_python", version = "0.0.0" }
+knar_diagnostics = { path = "crates/knar_diagnostics", version = "0.0.0" }
+knar_linter = { path = "crates/knar_linter", version = "0.0.0" }
+knar_workspace = { path = "crates/knar_workspace", version = "0.0.0" }
+
 # Ruff's internal component crates: pinned exactly, upgraded deliberately.
 ruff_python_ast = "=0.0.23"
 ruff_python_parser = "=0.0.23"

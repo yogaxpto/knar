@@ -8,7 +8,7 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-knar_python = { path = "../knar_python" }
+knar_python = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

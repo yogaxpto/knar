@@ -8,8 +8,8 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
-knar_diagnostics = { path = "../knar_diagnostics" }
-knar_python = { path = "../knar_python" }
+knar_diagnostics = { workspace = true }
+knar_python = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

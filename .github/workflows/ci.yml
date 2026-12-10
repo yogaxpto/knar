@@ -53,7 +53,7 @@ jobs:
           python-version: ${{ matrix.python }}
       # ruff runs the SIM116 overlap test; without it that test skips. Same pin as the ruff job.
       - run: python -m pip install pytest hypothesis ruff==0.17.6
-      - run: python -m pytest -q tests/differential
+      - run: python -m pytest -q tests/differential tests/bench tests/packaging
         env:
           KNAR_BIN: target/debug/knar
 
