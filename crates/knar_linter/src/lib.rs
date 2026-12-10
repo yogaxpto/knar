@@ -18,11 +18,14 @@ pub use checker::{CheckOutcome, Checker};
 pub use fix::{FixResult, MAX_FIX_ITERATIONS, fix_source, fix_with};
 pub use knar_python::ast::PythonVersion;
 pub use registry::{FixAvailability, Rule};
-pub use settings::{DEFAULT_TARGET_VERSION, LinterSettings};
+pub use settings::{
+    ChainOptions, DEFAULT_MIN_BRANCHES, DEFAULT_TARGET_VERSION, LinterSettings, RuleOptions,
+    RuleSet,
+};
 
 /// Parses `source` once and returns its syntax errors and rule violations, sorted by range
-/// start. A `.pyi` path parses as a stub, anything else as Python. Only the rules whose
-/// minimum Python version is at most the target version of `settings` run.
+/// start. A `.pyi` path parses as a stub, anything else as Python. Only the rules in
+/// `settings.rules` whose minimum Python version is at most the target version run.
 pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<Diagnostic> {
     let parsed = parse_unchecked_source(source, source_type_of(path));
     let mut diagnostics: Vec<Diagnostic> = parsed
@@ -30,15 +33,16 @@ pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<
         .iter()
         .map(|error| Diagnostic::syntax_error(error.error.to_string(), error.location))
         .collect();
-    let rules: Vec<Rule> = Rule::all()
+    let rules: Vec<Rule> = settings
+        .rules
         .iter()
-        .copied()
         .filter(|rule| rule.min_python_version() <= settings.target_version)
         .collect();
     let comment_ranges = CommentRanges::from(parsed.tokens());
     diagnostics.extend(
         Checker::new(source, &comment_ranges, &rules)
             .with_target_version(settings.target_version)
+            .with_rule_options(settings.rule_options)
             .check_module(parsed.syntax())
             .diagnostics,
     );
@@ -166,7 +170,10 @@ mod tests {
         "if x == 1:\n    pass\nelif x == 2:\n    pass\nelif x == 3:\n    pass\n";
 
     fn settings_for(target_version: PythonVersion) -> LinterSettings {
-        LinterSettings { target_version }
+        LinterSettings {
+            target_version,
+            ..LinterSettings::default()
+        }
     }
 
     fn rule_diagnostics(source: &str, target_version: PythonVersion) -> Vec<Diagnostic> {
@@ -236,6 +243,137 @@ mod tests {
                 .iter()
                 .all(|d| d.kind == DiagnosticKind::SyntaxError),
             "got {diagnostics:?}"
+        );
+    }
+
+    // rule selection
+
+    const ISINSTANCE_CHAIN: &str = "if isinstance(obj, int):\n    pass\nelif isinstance(obj, str):\n    pass\nelif isinstance(obj, bytes):\n    pass\n";
+
+    fn both_chains() -> String {
+        format!("{THREE_ARM_CHAIN}{ISINSTANCE_CHAIN}")
+    }
+
+    fn selecting(rules: &[Rule]) -> LinterSettings {
+        LinterSettings {
+            rules: rules.iter().copied().collect(),
+            ..LinterSettings::default()
+        }
+    }
+
+    fn codes(diagnostics: &[Diagnostic]) -> Vec<&str> {
+        diagnostics
+            .iter()
+            .map(|d| d.kind.code().map_or("syntax error", |code| code.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn every_rule_reports_by_default() {
+        let diagnostics = lint_source(
+            Path::new("a.py"),
+            &both_chains(),
+            &LinterSettings::default(),
+        );
+        assert_eq!(codes(&diagnostics), ["KNR001", "KNR002"]);
+    }
+
+    #[test]
+    fn only_the_selected_isinstance_rule_reports() {
+        let diagnostics = lint_source(
+            Path::new("a.py"),
+            &both_chains(),
+            &selecting(&[Rule::IsinstanceChainToMatch]),
+        );
+        assert_eq!(codes(&diagnostics), ["KNR002"]);
+    }
+
+    #[test]
+    fn only_the_selected_if_chain_rule_reports() {
+        let diagnostics = lint_source(
+            Path::new("a.py"),
+            &both_chains(),
+            &selecting(&[Rule::IfChainToMatch]),
+        );
+        assert_eq!(codes(&diagnostics), ["KNR001"]);
+    }
+
+    #[test]
+    fn selecting_both_rules_reports_both() {
+        let diagnostics = lint_source(
+            Path::new("a.py"),
+            &both_chains(),
+            &selecting(&[Rule::IfChainToMatch, Rule::IsinstanceChainToMatch]),
+        );
+        assert_eq!(codes(&diagnostics), ["KNR001", "KNR002"]);
+    }
+
+    #[test]
+    fn an_empty_rule_set_reports_nothing_on_a_valid_source() {
+        let diagnostics = lint_source(Path::new("a.py"), &both_chains(), &selecting(&[]));
+        assert!(diagnostics.is_empty(), "got {diagnostics:?}");
+    }
+
+    #[test]
+    fn an_empty_rule_set_still_reports_syntax_errors() {
+        let source = format!("{}y = = 2\n", both_chains());
+        let diagnostics = lint_source(Path::new("a.py"), &source, &selecting(&[]));
+        assert!(!diagnostics.is_empty());
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.kind == DiagnosticKind::SyntaxError),
+            "got {diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_selected_rule_still_needs_its_minimum_python_version() {
+        let settings = LinterSettings {
+            target_version: PythonVersion::PY39,
+            ..selecting(&[Rule::IsinstanceChainToMatch])
+        };
+        let diagnostics = lint_source(Path::new("a.py"), &both_chains(), &settings);
+        assert!(diagnostics.is_empty(), "got {diagnostics:?}");
+    }
+
+    #[test]
+    fn a_deselected_rule_is_not_fixed() {
+        let settings = selecting(&[Rule::IsinstanceChainToMatch]);
+        let result = fix_source(Path::new("a.py"), THREE_ARM_CHAIN, &settings, true);
+        assert_eq!(result.fixed, 0);
+        assert_eq!(result.source, THREE_ARM_CHAIN);
+        assert!(
+            result.diagnostics.is_empty(),
+            "got {:?}",
+            result.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_rule_that_is_not_selected_leaves_its_chain_while_the_selected_rule_is_fixed() {
+        let settings = selecting(&[Rule::IsinstanceChainToMatch]);
+        let result = fix_source(Path::new("a.py"), &both_chains(), &settings, true);
+        assert_eq!(result.fixed, 1);
+        assert_eq!(result.introduced_syntax_error, None);
+        let expected = format!(
+            "{THREE_ARM_CHAIN}match obj:\n    case int():\n        pass\n    case str():\n        pass\n    case bytes():\n        pass\n"
+        );
+        assert_eq!(result.source, expected);
+    }
+
+    #[test]
+    fn the_same_chain_is_fixed_when_its_rule_is_selected() {
+        let result = fix_source(
+            Path::new("a.py"),
+            THREE_ARM_CHAIN,
+            &LinterSettings::default(),
+            true,
+        );
+        assert_eq!(result.fixed, 1);
+        assert_eq!(
+            result.source,
+            "match x:\n    case 1:\n        pass\n    case 2:\n        pass\n    case 3:\n        pass\n"
         );
     }
 

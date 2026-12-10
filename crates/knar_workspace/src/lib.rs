@@ -1,15 +1,22 @@
 //! Configuration loading (`[tool.knar]` in `pyproject.toml`, or `knar.toml`) and file discovery.
 
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder};
 
 mod config;
+mod options;
+mod project;
+mod resolver;
 
 pub use config::{ConfigError, InvalidRequiresPython, parse_requires_python, requires_python};
+pub use project::{DEFAULT_EXCLUDE, ProjectConfig};
+pub use resolver::{CliOverrides, Resolver};
 
 /// Why file discovery failed.
 #[derive(Debug, thiserror::Error)]
@@ -39,14 +46,37 @@ impl DiscoveryError {
 pub struct Discovered {
     /// The Python files found, sorted and without duplicates.
     pub files: Vec<PathBuf>,
+    /// Files named on the command line that `--force-exclude` skipped, sorted and without
+    /// duplicates, in the form they were given.
+    pub excluded: Vec<PathBuf>,
     /// Problems that did not stop discovery, sorted by path.
     pub errors: Vec<DiscoveryError>,
 }
 
+/// Finds the Python files under `paths` with the default configuration and no force-exclude; see
+/// [`discover_with`].
+///
+/// # Errors
+///
+/// Returns [`DiscoveryError::NotFound`] for the first path (in argument order) that does not exist.
+pub fn discover(paths: &[PathBuf]) -> Result<Discovered, DiscoveryError> {
+    discover_with(paths, &Resolver::default(), false)
+}
+
 /// Finds the Python files (`*.py`, `*.pyi`) under `paths`; empty `paths` means `["."]`.
 ///
-/// A file given explicitly is always included. A directory is walked honouring `.gitignore` and
-/// `.ignore` files (also outside a git repository) and skipping hidden entries below it; symlinked
+/// A file given explicitly is always included, unless `force_exclude` is set and it is excluded by
+/// the `exclude` / `extend-exclude` of its configuration, hidden (its name, or a directory between
+/// it and the directory of its configuration), or matched by a `.gitignore` or `.ignore` file in its
+/// directory or above, by the `.git/info/exclude` of a repository above it, or by the global
+/// gitignore, also outside a git repository. Such files are listed in
+/// [`Discovered::excluded`].
+///
+/// A directory is walked honouring `.gitignore` and `.ignore` files (also outside a git
+/// repository), skipping hidden entries below it and the entries that `exclude` / `extend-exclude`
+/// of the configuration governing their directory skip. The directory itself is never excluded,
+/// whether `force_exclude` is set or not. A configuration that fails to load counts as the default
+/// one here: the caller reports the error when it asks the resolver for the settings. Symlinked
 /// directories are not descended into. The files are sorted and free of duplicates; paths keep the
 /// form they were given in, except that a leading `./` is removed.
 ///
@@ -54,7 +84,11 @@ pub struct Discovered {
 ///
 /// Returns [`DiscoveryError::NotFound`] for the first path (in argument order) that does not
 /// exist. Every other problem is collected in [`Discovered::errors`] and the rest is still found.
-pub fn discover(paths: &[PathBuf]) -> Result<Discovered, DiscoveryError> {
+pub fn discover_with(
+    paths: &[PathBuf],
+    resolver: &Resolver,
+    force_exclude: bool,
+) -> Result<Discovered, DiscoveryError> {
     let default = [PathBuf::from(".")];
     let paths = if paths.is_empty() { &default } else { paths };
 
@@ -67,12 +101,18 @@ pub fn discover(paths: &[PathBuf]) -> Result<Discovered, DiscoveryError> {
     }
 
     let mut files = BTreeSet::new();
+    let mut excluded = BTreeSet::new();
     let mut errors = Vec::new();
+    let mut ignore_files = IgnoreFiles::default();
     for path in paths {
         match fs::metadata(path) {
-            Ok(metadata) if metadata.is_dir() => walk(path, &mut files, &mut errors),
+            Ok(metadata) if metadata.is_dir() => walk(path, resolver, &mut files, &mut errors),
             Ok(metadata) if metadata.is_file() => {
-                files.insert(strip_current_dir(path));
+                if force_exclude && is_force_excluded(path, resolver, &mut ignore_files) {
+                    excluded.insert(strip_current_dir(path));
+                } else {
+                    files.insert(strip_current_dir(path));
+                }
             }
             Ok(_) => errors.push(DiscoveryError::NotAFile {
                 path: strip_current_dir(path),
@@ -92,14 +132,24 @@ pub fn discover(paths: &[PathBuf]) -> Result<Discovered, DiscoveryError> {
     errors.dedup_by(|a, b| a.path() == b.path() && a.to_string() == b.to_string());
     Ok(Discovered {
         files: files.into_iter().collect(),
+        excluded: excluded.into_iter().collect(),
         errors,
     })
 }
 
 /// Adds the Python files below the directory `root` to `files` and the problems to `errors`.
-fn walk(root: &Path, files: &mut BTreeSet<PathBuf>, errors: &mut Vec<DiscoveryError>) {
+fn walk(
+    root: &Path,
+    resolver: &Resolver,
+    files: &mut BTreeSet<PathBuf>,
+    errors: &mut Vec<DiscoveryError>,
+) {
     let root = strip_current_dir(root);
-    let walker = WalkBuilder::new(&root).require_git(false).build();
+    let resolver = resolver.clone();
+    let walker = WalkBuilder::new(&root)
+        .require_git(false)
+        .filter_entry(move |entry| entry.depth() == 0 || !is_walk_excluded(&resolver, entry))
+        .build();
     for entry in walker {
         match entry {
             Ok(entry) => {
@@ -110,6 +160,90 @@ fn walk(root: &Path, files: &mut BTreeSet<PathBuf>, errors: &mut Vec<DiscoveryEr
             Err(error) => collect_errors(&error, &root, errors),
         }
     }
+}
+
+/// Whether the configuration governing the directory of the walk entry excludes the entry.
+fn is_walk_excluded(resolver: &Resolver, entry: &ignore::DirEntry) -> bool {
+    let path = entry.path();
+    let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+    match path.parent().map(|dir| resolver.resolve(dir)) {
+        Some(Ok(config)) => config.excludes_entry(path, is_dir),
+        _ => project::is_default_name(path.file_name()),
+    }
+}
+
+/// Whether `--force-exclude` skips the file `path` given on the command line.
+fn is_force_excluded(path: &Path, resolver: &Resolver, ignore_files: &mut IgnoreFiles) -> bool {
+    let Ok(path) = config::absolute(path) else {
+        return false;
+    };
+    let config = path.parent().and_then(|dir| resolver.resolve(dir).ok());
+    let excluded = match &config {
+        Some(config) => config.is_excluded(&path, false),
+        None => project::excluded_by_default_names(&path),
+    };
+    if excluded {
+        return true;
+    }
+    let cwd = std::env::current_dir().ok();
+    let base = config
+        .as_ref()
+        .and_then(|config| config.path())
+        .and_then(Path::parent)
+        .or(cwd.as_deref());
+    project::below(&path, base).into_iter().any(|part| {
+        let hidden = part
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+        hidden || ignore_files.ignores(part, part != path)
+    })
+}
+
+/// The ignore files of directories, read once, and the global gitignore.
+#[derive(Default)]
+struct IgnoreFiles {
+    dirs: HashMap<PathBuf, [Gitignore; 3]>,
+    global: OnceCell<Gitignore>,
+}
+
+impl IgnoreFiles {
+    /// Whether the ignore files above `path` ignore it, the way a walk applies them: `.ignore`
+    /// files first, then `.gitignore` files, then the `.git/info/exclude` of a repository, then the
+    /// global gitignore; within a kind the nearest directory first.
+    fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
+        for dir in path.ancestors().skip(1) {
+            self.dirs
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| directory_matchers(dir));
+        }
+        for kind in 0..3 {
+            for dir in path.ancestors().skip(1) {
+                if let Some(matchers) = self.dirs.get(dir) {
+                    match matchers[kind].matched(path, is_dir) {
+                        Match::Ignore(_) => return true,
+                        Match::Whitelist(_) => return false,
+                        Match::None => {}
+                    }
+                }
+            }
+        }
+        let global = self.global.get_or_init(|| Gitignore::global().0);
+        matches!(global.matched(path, is_dir), Match::Ignore(_))
+    }
+}
+
+/// The matchers of `.ignore`, `.gitignore` and `.git/info/exclude` in `dir`, each rooted at `dir`.
+fn directory_matchers(dir: &Path) -> [Gitignore; 3] {
+    let mut exclude = GitignoreBuilder::new(dir);
+    if dir.join(".git").is_dir() {
+        // A missing or unreadable exclude file leaves the matcher empty.
+        let _ = exclude.add(dir.join(".git/info/exclude"));
+    }
+    [
+        Gitignore::new(dir.join(".ignore")).0,
+        Gitignore::new(dir.join(".gitignore")).0,
+        exclude.build().unwrap_or_else(|_| Gitignore::empty()),
+    ]
 }
 
 /// Whether the walk entry is a regular file, or a symlink to one.

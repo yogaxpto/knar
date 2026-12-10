@@ -44,6 +44,7 @@ fn crlf(raw: &str) -> String {
 fn settings(version: PythonVersion) -> LinterSettings {
     LinterSettings {
         target_version: version,
+        ..LinterSettings::default()
     }
 }
 

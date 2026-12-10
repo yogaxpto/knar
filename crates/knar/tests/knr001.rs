@@ -1050,13 +1050,35 @@ fn a_config_error_on_an_explicit_file_prints_no_finding_and_exits_2() {
 }
 
 #[test]
-fn the_flag_means_no_pyproject_is_read_at_all() {
+fn the_flag_means_requires_python_is_not_read() {
     let tmp = tempfile::tempdir().expect("a temporary directory is created");
-    write(tmp.path(), "pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "pyproject.toml", &pyproject("banana"));
     write(tmp.path(), "a.py", CHAIN);
 
     let output = check_in(tmp.path(), &["a.py", "--target-version", "py310"]);
 
     assert_reported(&output, "a.py:1:1");
     assert_eq!(stderr(&output), "");
+}
+
+#[test]
+fn a_malformed_pyproject_is_a_config_error_even_with_the_flag() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "pyproject.toml", "[project\nname = \n");
+    write(tmp.path(), "a.py", CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py310"]);
+
+    assert_eq!(exit_code(&output), Some(2), "stdout: {}", stdout(&output));
+    let err = stderr(&output);
+    assert!(err.starts_with("error: "), "stderr: {err}");
+    assert!(
+        err.contains("pyproject.toml: Invalid TOML"),
+        "stderr: {err}"
+    );
+    assert!(
+        !stdout(&output).contains("KNR001"),
+        "stdout: {}",
+        stdout(&output)
+    );
 }

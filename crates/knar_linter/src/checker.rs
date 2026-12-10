@@ -8,7 +8,7 @@ use knar_python::trivia::CommentRanges;
 use crate::registry::Rule;
 use crate::rules::if_chain_to_match;
 use crate::rules::isinstance_chain::{self, ModuleBindings};
-use crate::settings::DEFAULT_TARGET_VERSION;
+use crate::settings::{DEFAULT_TARGET_VERSION, RuleOptions};
 
 /// What a walk found and how much it walked.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -27,6 +27,8 @@ pub struct Checker<'a> {
     module_bindings: Option<ModuleBindings>,
     /// The oldest Python version the code must run on.
     target_version: PythonVersion,
+    /// The options of the rules.
+    rule_options: RuleOptions,
     /// Whether the nearest enclosing scope of the statement being visited is a class body.
     in_class_body: bool,
     outcome: CheckOutcome,
@@ -40,6 +42,7 @@ impl<'a> Checker<'a> {
             rules,
             module_bindings: None,
             target_version: DEFAULT_TARGET_VERSION,
+            rule_options: RuleOptions::default(),
             in_class_body: false,
             outcome: CheckOutcome::default(),
         }
@@ -51,6 +54,18 @@ impl<'a> Checker<'a> {
     pub fn with_target_version(mut self, target_version: PythonVersion) -> Self {
         self.target_version = target_version;
         self
+    }
+
+    /// Sets the options the rules read with [`Checker::rule_options`].
+    #[must_use]
+    pub fn with_rule_options(mut self, rule_options: RuleOptions) -> Self {
+        self.rule_options = rule_options;
+        self
+    }
+
+    /// The options of the rules.
+    pub(crate) fn rule_options(&self) -> &RuleOptions {
+        &self.rule_options
     }
 
     /// The oldest Python version the code must run on.

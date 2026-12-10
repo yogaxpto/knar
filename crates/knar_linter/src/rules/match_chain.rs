@@ -22,9 +22,6 @@ mod fix;
 pub(crate) use dispatch::{Dispatch, DispatchArm, dispatch_fix};
 pub(crate) use fix::{bodies, match_text};
 
-/// Fewest arms (`if`, `elif`s and `else`) a chain needs to be reported.
-pub(crate) const MIN_ARMS: usize = 3;
-
 /// One `if`, `elif` or `else` of a chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Arm {

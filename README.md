@@ -23,9 +23,43 @@ match status:
         fail(status)
 ```
 
-knar follows the same idea as [Ruff](https://github.com/astral-sh/ruff): a tool built in Rust so that Python projects work better. It is fast, ships as a single binary installable with `pip` or `uv`, and is configured from `pyproject.toml`. It only offers a fix when the rewrite provably keeps the code's behaviour.
+knar follows the same idea as [Ruff](https://github.com/astral-sh/ruff): a tool built in Rust so that Python projects work better. It is fast, ships as a single binary installable with `pip` or `uv`, and is configured from `pyproject.toml` or `knar.toml`. It only offers a fix when the rewrite provably keeps the code's behaviour.
 
 **Status:** early development. `knar check` finds the Python files under the given paths and reports syntax errors (text or JSON). It ships KNR001 (`if-chain-to-match`) and KNR002 (`isinstance-chain-to-match`) with `--fix`, `--unsafe-fixes` and `--diff`; their safe fixes are proved by a differential test harness. The published `0.0.0` releases are placeholders.
+
+## Configuration
+
+knar reads `[tool.knar]` in `pyproject.toml`, or a `knar.toml` with the same keys at the top level. For each file it uses the nearest directory, searching up from the file's own, that holds either file; nothing is merged from configs further up, and `knar.toml` wins when both are in one directory. Paths and patterns are relative to the config file.
+
+```toml
+# pyproject.toml
+[tool.knar]
+target-version = "py312"         # default: [project].requires-python, else py310
+select = ["KNR001"]              # default: every rule; prefixes and ALL work
+extend-exclude = ["migrations/"]
+
+[tool.knar.rules.if-chain-to-match]
+min-branches = 2                 # default 3
+
+[tool.knar.per-file-ignores]
+"tests/**" = ["KNR001"]
+```
+
+The same in `knar.toml`:
+
+```toml
+target-version = "py312"
+select = ["KNR001"]
+extend-exclude = ["migrations/"]
+
+[rules.if-chain-to-match]
+min-branches = 2
+
+[per-file-ignores]
+"tests/**" = ["KNR001"]
+```
+
+On the command line, `--target-version`, `--select`, `--ignore` and `--extend-select` override the config like Ruff's options of the same names, and `--force-exclude` skips files named on the command line that the config excludes (for pre-commit). Every key and the default exclude list are in [the build guide, section 7](knar-build-guide.md#7-cli-and-configuration).
 
 ## License
 

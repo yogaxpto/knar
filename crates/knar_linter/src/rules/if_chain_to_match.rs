@@ -36,8 +36,8 @@ use knar_python::trivia::CommentRanges;
 use crate::checker::Checker;
 use crate::registry::Rule;
 use crate::rules::match_chain::{
-    self, Arm, CasePattern, MIN_ARMS, PatternKind, TextBailOut, conditions, dispatch_fix,
-    dotted_text, flatten_or, match_fix,
+    self, Arm, CasePattern, PatternKind, TextBailOut, conditions, dispatch_fix, dotted_text,
+    flatten_or, match_fix,
 };
 
 mod dict_dispatch;
@@ -119,13 +119,25 @@ struct Findings {
     literal_compared_first: bool,
 }
 
-/// Parses the chain headed by `stmt`. `None` means the chain is not reported.
+/// [`analyze_with`] with the default minimum of branches.
+#[cfg(test)]
 pub(crate) fn analyze(
     stmt: &StmtIf,
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<IfChain> {
-    if stmt.elif_else_clauses.len() + 1 < MIN_ARMS {
+    analyze_with(stmt, source, comment_ranges, crate::DEFAULT_MIN_BRANCHES)
+}
+
+/// Parses the chain headed by `stmt`, which needs at least `min_branches` arms. `None` means the
+/// chain is not reported.
+pub(crate) fn analyze_with(
+    stmt: &StmtIf,
+    source: &str,
+    comment_ranges: &CommentRanges,
+    min_branches: usize,
+) -> Option<IfChain> {
+    if stmt.elif_else_clauses.len() + 1 < min_branches {
         return None;
     }
     let comparisons = conditions(stmt)
@@ -154,7 +166,13 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
         check_dispatch(checker, stmt);
         return;
     }
-    let Some(chain) = analyze(stmt, checker.source(), checker.comment_ranges()) else {
+    let min_branches = checker.rule_options().if_chain_to_match.min_branches;
+    let Some(chain) = analyze_with(
+        stmt,
+        checker.source(),
+        checker.comment_ranges(),
+        min_branches,
+    ) else {
         return;
     };
     let Some(first_arm) = chain.arms.first() else {
@@ -179,7 +197,8 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
 /// can be one (see [`dict_dispatch`]), and always with the `Unsafe` fix.
 fn check_dispatch(checker: &mut Checker, stmt: &StmtIf) {
     let source = checker.source();
-    let Some(chain) = analyze(stmt, source, checker.comment_ranges()) else {
+    let min_branches = checker.rule_options().if_chain_to_match.min_branches;
+    let Some(chain) = analyze_with(stmt, source, checker.comment_ranges(), min_branches) else {
         return;
     };
     let Some(first_arm) = chain.arms.first() else {
@@ -492,7 +511,10 @@ mod tests {
 
     use super::PatternKind::{Literal, Singleton, Value};
     use super::{IfChain, NoFixReason, PatternKind, Verdict, analyze};
-    use crate::{FixResult, LinterSettings, Rule, SourceMap, fix_source, lint_source};
+    use crate::{
+        ChainOptions, FixResult, LinterSettings, PythonVersion, Rule, RuleOptions, SourceMap,
+        fix_source, lint_source,
+    };
 
     // Helpers
 
@@ -3813,6 +3835,195 @@ else:
         assert!(result.source.contains("match status:\r\n"));
         if let Err(error) = parse_module(&result.source) {
             panic!("the fixed CRLF fixture does not parse: {error}");
+        }
+    }
+
+    // The minimum of branches (`min-branches`): this rule reads its own option
+
+    fn knr001_with_min_branches(min_branches: usize) -> LinterSettings {
+        LinterSettings {
+            rule_options: RuleOptions {
+                if_chain_to_match: ChainOptions { min_branches },
+                ..RuleOptions::default()
+            },
+            ..LinterSettings::default()
+        }
+    }
+
+    fn knr002_with_min_branches(min_branches: usize) -> LinterSettings {
+        LinterSettings {
+            rule_options: RuleOptions {
+                isinstance_chain_to_match: ChainOptions { min_branches },
+                ..RuleOptions::default()
+            },
+            ..LinterSettings::default()
+        }
+    }
+
+    fn lint_with(source: &str, settings: &LinterSettings) -> Vec<Diagnostic> {
+        lint_source(Path::new("a.py"), source, settings)
+    }
+
+    fn fix_with_settings(source: &str, settings: &LinterSettings) -> FixResult {
+        fix_source(Path::new("a.py"), source, settings, true)
+    }
+
+    const TWO_ARMS_ELIF: &str = "if status == 1:\n    one()\nelif status == 2:\n    two()\n";
+
+    const TWO_ARMS_ELSE: &str = "if status == 1:\n    one()\nelse:\n    other()\n";
+
+    #[test]
+    fn a_two_arm_chain_is_not_reported_by_default() {
+        for source in [TWO_ARMS_ELIF, TWO_ARMS_ELSE] {
+            let diagnostics = lint(source);
+            assert!(diagnostics.is_empty(), "got {diagnostics:?} for:\n{source}");
+        }
+    }
+
+    #[test]
+    fn a_two_arm_chain_is_reported_when_min_branches_is_two() {
+        let settings = knr001_with_min_branches(2);
+        for source in [TWO_ARMS_ELIF, TWO_ARMS_ELSE] {
+            let diagnostics = lint_with(source, &settings);
+            assert_eq!(diagnostics.len(), 1, "got {diagnostics:?} for:\n{source}");
+            assert_eq!(
+                diagnostics[0].kind,
+                DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+            );
+            assert_eq!(diagnostics[0].message, BASE_MESSAGE);
+            assert_eq!(usize::from(diagnostics[0].range.start()), 0);
+        }
+    }
+
+    #[test]
+    fn a_single_arm_is_not_reported_even_when_min_branches_is_two() {
+        let settings = knr001_with_min_branches(2);
+        let diagnostics = lint_with("if status == 1:\n    one()\n", &settings);
+        assert!(diagnostics.is_empty(), "got {diagnostics:?}");
+    }
+
+    #[test]
+    fn a_three_arm_chain_is_still_reported_when_min_branches_is_two() {
+        let source = chain(&["status == 1", "status == 2", "status == 3"]);
+        assert_eq!(lint_with(&source, &knr001_with_min_branches(2)).len(), 1);
+    }
+
+    #[test]
+    fn min_branches_four_silences_a_three_arm_chain() {
+        let settings = knr001_with_min_branches(4);
+        let three = chain(&["status == 1", "status == 2", "status == 3"]);
+        assert_eq!(lint(&three).len(), 1, "the default reports it");
+        assert!(lint_with(&three, &settings).is_empty());
+        assert!(
+            lint_with(
+                &with_else(chain(&["status == 1", "status == 2"])),
+                &settings
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn min_branches_four_reports_a_four_arm_chain() {
+        let settings = knr001_with_min_branches(4);
+        let four = chain(&["status == 1", "status == 2", "status == 3", "status == 4"]);
+        assert_eq!(lint_with(&four, &settings).len(), 1);
+        let four_with_else = with_else(chain(&["status == 1", "status == 2", "status == 3"]));
+        assert_eq!(lint_with(&four_with_else, &settings).len(), 1);
+    }
+
+    #[test]
+    fn the_isinstance_rule_option_does_not_make_this_rule_report_a_two_arm_chain() {
+        let settings = knr002_with_min_branches(2);
+        for source in [TWO_ARMS_ELIF, TWO_ARMS_ELSE] {
+            let diagnostics = lint_with(source, &settings);
+            assert!(diagnostics.is_empty(), "got {diagnostics:?} for:\n{source}");
+        }
+    }
+
+    #[test]
+    fn the_isinstance_rule_option_does_not_silence_this_rule() {
+        let three = chain(&["status == 1", "status == 2", "status == 3"]);
+        assert_eq!(lint_with(&three, &knr002_with_min_branches(4)).len(), 1);
+    }
+
+    #[test]
+    fn this_rules_option_does_not_apply_to_the_other_rule() {
+        let source = format!(
+            "{TWO_ARMS_ELIF}if isinstance(x, int):\n    pass\nelif isinstance(x, str):\n    pass\n"
+        );
+        let diagnostics = lint_with(&source, &knr001_with_min_branches(2));
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].kind,
+            DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+        );
+    }
+
+    #[test]
+    fn a_two_arm_chain_with_an_elif_becomes_a_match_on_python_3_10() {
+        let settings = knr001_with_min_branches(2);
+        let result = fix_with_settings(TWO_ARMS_ELIF, &settings);
+        assert_eq!(result.fixed, 1);
+        assert_eq!(result.introduced_syntax_error, None);
+        assert_eq!(
+            result.source,
+            "match status:\n    case 1:\n        one()\n    case 2:\n        two()\n"
+        );
+        assert!(parse_module(&result.source).is_ok());
+        let again = fix_with_settings(&result.source, &settings);
+        assert_eq!(again.fixed, 0);
+        assert_eq!(again.source, result.source);
+    }
+
+    #[test]
+    fn a_two_arm_chain_with_an_else_becomes_a_match_with_a_wildcard_on_python_3_10() {
+        let settings = knr001_with_min_branches(2);
+        let result = fix_with_settings(TWO_ARMS_ELSE, &settings);
+        assert_eq!(result.fixed, 1);
+        assert_eq!(result.introduced_syntax_error, None);
+        assert_eq!(
+            result.source,
+            "match status:\n    case 1:\n        one()\n    case _:\n        other()\n"
+        );
+        assert!(parse_module(&result.source).is_ok());
+        let again = fix_with_settings(&result.source, &settings);
+        assert_eq!(again.fixed, 0);
+        assert_eq!(again.source, result.source);
+    }
+
+    #[test]
+    fn a_two_arm_chain_is_a_dict_dispatch_on_python_3_8_and_3_9() {
+        for version in [PythonVersion::PY38, PythonVersion::PY39] {
+            let settings = LinterSettings {
+                target_version: version,
+                ..knr001_with_min_branches(2)
+            };
+            let result = fix_with_settings(TWO_ARMS_ELIF, &settings);
+            assert_eq!(result.fixed, 1, "{version:?}");
+            assert_eq!(
+                result.source,
+                "{\n    2: lambda: two(),\n    1: lambda: one(),\n}.get(status, lambda: None)()\n",
+                "{version:?}"
+            );
+            assert!(parse_module(&result.source).is_ok(), "{version:?}");
+
+            let result = fix_with_settings(TWO_ARMS_ELSE, &settings);
+            assert_eq!(result.fixed, 1, "{version:?}");
+            assert_eq!(
+                result.source, "{\n    1: lambda: one(),\n}.get(status, lambda: other())()\n",
+                "{version:?}"
+            );
+            assert!(parse_module(&result.source).is_ok(), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn a_two_arm_chain_is_left_alone_by_the_fix_with_the_default_minimum() {
+        for source in [TWO_ARMS_ELIF, TWO_ARMS_ELSE] {
+            let result = fix_with_settings(source, &LinterSettings::default());
+            assert_eq!(result.fixed, 0);
+            assert_eq!(result.source, source);
         }
     }
 }
