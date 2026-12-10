@@ -13,6 +13,7 @@ mod fix;
 mod registry;
 mod rules;
 mod settings;
+mod suppression;
 
 pub use checker::{CheckOutcome, Checker};
 pub use fix::{FixResult, MAX_FIX_ITERATIONS, fix_source, fix_with};
@@ -25,7 +26,9 @@ pub use settings::{
 
 /// Parses `source` once and returns its syntax errors and rule violations, sorted by range
 /// start. A `.pyi` path parses as a stub, anything else as Python. Only the rules in
-/// `settings.rules` whose minimum Python version is at most the target version run.
+/// `settings.rules` whose minimum Python version is at most the target version run. A rule
+/// violation that a `# noqa`, `# knar: ignore[...]` or file-level `# knar: noqa` comment
+/// suppresses is left out; syntax errors are never suppressed.
 pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<Diagnostic> {
     let parsed = parse_unchecked_source(source, source_type_of(path));
     let mut diagnostics: Vec<Diagnostic> = parsed
@@ -46,6 +49,7 @@ pub fn lint_source(path: &Path, source: &str, settings: &LinterSettings) -> Vec<
             .check_module(parsed.syntax())
             .diagnostics,
     );
+    suppression::remove_suppressed(&mut diagnostics, source, &comment_ranges);
     diagnostics.sort_by_key(|diagnostic| diagnostic.range.start());
     diagnostics
 }

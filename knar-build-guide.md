@@ -111,11 +111,12 @@ files ──► discover (ignore) ──► rayon par_iter
                                    ▼
                      Checker walks AST (ruff_python_ast::visitor)
                        └─ dispatches nodes to enabled rules
+                          (select / ignore / per-file-ignores)
                                    │
                                    ▼
                      Vec<Diagnostic { code, range, message, fix: Option<Fix> }>
                                    │
-                     filter by # noqa / per-file-ignores
+                     filter by # noqa / # knar: ignore / # knar: noqa
                                    │
               ┌────────────────────┼─────────────────────┐
               ▼                    ▼                     ▼
@@ -333,7 +334,14 @@ min-branches = 3
 
 Hidden files and directories, and paths listed in `.gitignore` / `.ignore`, are always skipped. A file named on the command line is still checked unless `--force-exclude` is given. Unknown keys, wrong types and unknown rule names are errors: exit 2 with `` error: <file>: `<key path>`: <message> ``.
 
-Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept `# knar: ignore[KNR001]` too.
+**Suppression comments** use Ruff's syntax:
+
+- `# noqa: KNR001` on the line where a finding starts (for a chain, the `if` line) suppresses that finding and its fix. Several codes are separated by commas or spaces (`# noqa: KNR001, KNR002`, `# noqa:KNR001,KNR002`), `noqa` may be in any case, and the comment may follow other text (`# type: ignore  # noqa: KNR001`). Codes are matched exactly, so `# noqa: KNR0` suppresses nothing, and other tools' codes in the list (`# noqa: E501, KNR001`) are ignored.
+- A bare `# noqa` suppresses every rule on its line.
+- `# knar: ignore[KNR001]` (or `[KNR001, KNR002]`) works like `# noqa: KNR001`.
+- `# knar: noqa` on a line of its own suppresses every rule in the file; `# knar: noqa: KNR001` suppresses only the listed rules.
+
+Only real comments count, never text inside a string. Syntax errors are never suppressed. Suppressed findings are not printed, not counted and do not change the exit code. A malformed directive (`# noqa:` with no code, `# knar: ignore` without brackets) suppresses nothing.
 
 ---
 
@@ -419,7 +427,7 @@ manifest-path = "crates/knar/Cargo.toml"
 - [x] KNR002 (isinstance chains).
 
 **M3: Config and polish (v0.2)**
-- [ ] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
+- [x] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
 - [ ] `knar rule <CODE>` docs, `github` output format.
 - [ ] Ecosystem benchmark versus a baseline (e.g. time to lint CPython `Lib/`).
 
