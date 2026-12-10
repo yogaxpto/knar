@@ -11,9 +11,9 @@ repository.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
-knar_diagnostics = { path = "../knar_diagnostics" }
-knar_linter = { path = "../knar_linter" }
-knar_workspace = { path = "../knar_workspace" }
+knar_diagnostics = { workspace = true }
+knar_linter = { workspace = true }
+knar_workspace = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

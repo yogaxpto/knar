@@ -110,13 +110,15 @@ macro_rules! define_rules {
                 }
             }
 
-            /// The rule's documentation page: the exact bytes of `docs/rules/<CODE>.md`,
-            /// embedded at compile time.
+            /// The rule's documentation page, embedded at compile time. The canonical page is
+            /// `docs/rules/<CODE>.md`; the crate embeds its byte-identical mirror
+            /// `crates/knar_linter/rule_docs/<CODE>.md`, because a packaged crate cannot reach
+            /// files outside its folder (`tests/rule_docs.rs` keeps the two equal).
             pub fn docs(self) -> &'static str {
                 match self {
                     $(Rule::$variant => include_str!(concat!(
                         env!("CARGO_MANIFEST_DIR"),
-                        "/../../docs/rules/",
+                        "/rule_docs/",
                         $code,
                         ".md"
                     )),)*

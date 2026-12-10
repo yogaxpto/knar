@@ -1,8 +1,10 @@
 """The pure parts of `scripts/bench.py`, the ecosystem benchmark (Phase 4).
 
 The script is loaded by path (it is not a package), inside a fixture, so each test fails on its
-own when it is missing. Nothing here runs git, cargo, uv or hyperfine: the hyperfine output is a
-recorded `--export-json` file under `fixtures/`, and the corpus files are written into `tmp_path`.
+own when it is missing. Nothing here runs cargo, uv or hyperfine: the hyperfine output is a
+recorded `--export-json` file under `fixtures/` (or written by a stand-in for `run`), and the
+corpus files are written into `tmp_path`. `export_baseline` runs git on a temporary repository
+(skipped when git is missing); `lint_once` runs a small Python script as the linter.
 The tests that read TOML need `tomllib` (Python 3.11+) and skip on 3.10.
 """
 
@@ -10,7 +12,11 @@ from __future__ import annotations
 
 import dataclasses
 import importlib.util
+import inspect
 import json
+import os
+import shutil
+import subprocess
 import sys
 from datetime import date
 from pathlib import Path
@@ -676,147 +682,249 @@ def test_render_section_rows_in_order_with_ratios_to_the_baseline(bench):
     assert [row.rsplit(" | ", 1)[1] for row in rows] == ["1.50x |", "1.00x |", "0.25x |"]
 
 
-# ---------------------------------------------------------------- 7b. read errors (Amendment 2)
-
-EXPECTED_CPYTHON_SECTION_WITH_ERRORS = (
-    EXPECTED_CPYTHON_SECTION
-    + "\n"
-    + "- knar (working tree) could not read 3 files (exit 2); "
-    + "the other files are timed and counted.\n"
-    + "- knar `origin/main` (`abc1234`) could not read 3 files (exit 2); "
-    + "the other files are timed and counted.\n"
-)
+# ---------------------------------------------------------------- 7b. no exit-2 tolerance (F4)
 
 
-def with_errors(result, **errors):
-    """`result` with `errors` set on the named rows (`knar`, `baseline`, `ruff`)."""
-    return dataclasses.replace(
-        result,
-        **{
-            name: dataclasses.replace(getattr(result, name), errors=n) for name, n in errors.items()
-        },
-    )
-
-
-def test_row_errors_default_to_zero(bench):
-    row = bench.Row("tool", 10, 2, 0.5, 0.1)
-    assert row.errors == 0
-    assert bench.Row("tool", 10, 2, 0.5, 0.1, 3).errors == 3
-    assert bench.Row("tool", 10, 2, 0.5, 0.1, errors=4).errors == 4
-
-
-def test_row_without_errors_equals_one_with_zero_errors(bench):
-    assert bench.Row("tool", 10, 2, 0.5, 0.1) == bench.Row("tool", 10, 2, 0.5, 0.1, errors=0)
-
-
-def test_count_read_errors_of_the_real_cpython_stderr(bench):
-    text = (FIXTURES / "knar_read_errors.stderr").read_text(encoding="utf-8")
-    assert bench.count_read_errors(text) == 3
-
-
-@pytest.mark.parametrize("text", ["", "\n", "   \n\t\n  "], ids=["empty", "newline", "whitespace"])
-def test_count_read_errors_of_blank_text_is_zero(bench, text):
-    assert bench.count_read_errors(text) == 0
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "error: unknown rule `KNR999`\n",
-        "warning: Failed to read /cache/Lib/a.py: stream did not contain valid UTF-8\n",
-        "  error: Failed to read /cache/Lib/a.py: stream did not contain valid UTF-8\n",
-        "knar: error: Failed to read /cache/Lib/a.py: stream did not contain valid UTF-8\n",
-        "note: error: Failed to read /cache/Lib/a.py: boom\n",
-        "error: failed to read /cache/Lib/a.py: boom\n",
-    ],
-    ids=["other-error", "warning", "indented", "prefixed", "mid-line", "lower-case"],
-)
-def test_count_read_errors_ignores_lines_that_are_not_knars_read_error(bench, text):
-    assert bench.count_read_errors(text) == 0
-
-
-def test_count_read_errors_counts_only_the_matching_lines_of_a_mix(bench):
-    text = (
-        "warning: something odd\n"
-        "error: Failed to read /cache/Lib/a.py: stream did not contain valid UTF-8\n"
-        "error: unknown rule `KNR999`\n"
-        "\n"
-        "see: error: Failed to read /cache/Lib/b.py: not at line start\n"
-        "error: Failed to read /cache/Lib/c.py: stream did not contain valid UTF-8\n"
-    )
-    assert bench.count_read_errors(text) == 2
-
-
-def test_count_read_errors_counts_a_last_line_without_a_newline(bench):
-    assert bench.count_read_errors("error: Failed to read /cache/a.py: boom") == 1
-
-
-def test_render_section_with_zero_errors_everywhere_is_unchanged(bench):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), knar=0, ruff=0)
-    assert bench.render_section(result, "origin/main", "abc1234") == EXPECTED_CPYTHON_SECTION
-
-
-def test_render_section_with_read_errors_on_knar_and_baseline_is_exact(bench):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), knar=3, baseline=3)
-    section = bench.render_section(result, "origin/main", "abc1234")
-    assert section == EXPECTED_CPYTHON_SECTION_WITH_ERRORS
-    assert section.endswith("\n")
-
-
-def test_render_section_note_is_singular_for_one_file(bench):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), knar=1)
-    assert bench.render_section(result, "origin/main", "abc1234") == (
-        EXPECTED_CPYTHON_SECTION
-        + "\n"
-        + "- knar (working tree) could not read 1 file (exit 2); "
-        + "the other files are timed and counted.\n"
-    )
-
-
-def test_render_section_note_is_plural_for_two_files(bench):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), baseline=2)
-    section = bench.render_section(result, "origin/main", "abc1234")
-    assert section.endswith(
-        "\n- knar `origin/main` (`abc1234`) could not read 2 files (exit 2); "
-        "the other files are timed and counted.\n"
-    )
-
-
-@pytest.mark.parametrize(
-    ("row", "tool"),
-    [
-        pytest.param("knar", "knar (working tree)", id="knar"),
-        pytest.param("baseline", "knar `origin/main` (`abc1234`)", id="baseline"),
-        pytest.param("ruff", RUFF_LABEL, id="ruff"),
-    ],
-)
-def test_render_section_has_a_note_only_for_the_row_with_errors(bench, row, tool):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), **{row: 3})
-    section = bench.render_section(result, "origin/main", "abc1234")
-    assert section == (
-        EXPECTED_CPYTHON_SECTION
-        + f"\n- {tool} could not read 3 files (exit 2); the other files are timed and counted.\n"
-    )
-    assert section.count("could not read") == 1
-
-
-def test_render_section_notes_follow_row_order_after_one_blank_line(bench):
-    result = with_errors(result_from_fixture(bench, make_corpus(bench)), ruff=2, baseline=1, knar=3)
-    section = bench.render_section(result, "origin/main", "abc1234")
-    table, _, notes = section.partition("\n\n- ")
-    assert table + "\n" == EXPECTED_CPYTHON_SECTION.rstrip("\n") + "\n"
-    note_lines = ("- " + notes).splitlines()
-    assert [line.split(" could not")[0] for line in note_lines] == [
-        "- knar (working tree)",
-        "- knar `origin/main` (`abc1234`)",
-        f"- {RUFF_LABEL}",
+def test_row_takes_exactly_five_fields(bench):
+    row = bench.Row("t", 1, 2, 0.5, 0.1)
+    assert (row.tool, row.files, row.findings, row.mean, row.stddev) == ("t", 1, 2, 0.5, 0.1)
+    assert [field.name for field in dataclasses.fields(bench.Row)] == [
+        "tool",
+        "files",
+        "findings",
+        "mean",
+        "stddev",
     ]
-    assert [line.split("read ")[1].split(" (")[0] for line in note_lines] == [
-        "3 files",
-        "1 file",
-        "2 files",
+    with pytest.raises(TypeError):
+        bench.Row("t", 1, 2, 0.5, 0.1, 3)
+
+
+def test_the_read_error_helpers_are_gone(bench):
+    assert not hasattr(bench, "count_read_errors")
+    assert not hasattr(bench, "READ_ERROR_PREFIX")
+
+
+def test_render_section_never_prints_could_not_read(bench):
+    result = result_from_fixture(bench, make_corpus(bench))
+    for name in ("knar", "baseline", "ruff"):
+        # Even a row carrying a stray `errors` attribute gets no note.
+        object.__setattr__(getattr(result, name), "errors", 3)
+    section = bench.render_section(result, "origin/main", "abc1234")
+    assert "could not read" not in section
+    assert section == EXPECTED_CPYTHON_SECTION
+
+
+FAKE_LINTER = """\
+import sys
+
+code = int(sys.argv[1])
+findings = int(sys.argv[2])
+print("[" + ", ".join(['{"code": "KNR001"}'] * findings) + "]")
+if code == 2:
+    print("error: Failed to read /cache/Lib/a.py: stream did not contain valid UTF-8",
+          file=sys.stderr)
+    print("error: Failed to read /cache/Lib/b.py: stream did not contain valid UTF-8",
+          file=sys.stderr)
+raise SystemExit(code)
+"""
+
+
+@pytest.fixture
+def fake_linter(tmp_path):
+    """argv of a linter that prints `findings` JSON findings and exits with `code`."""
+    script = tmp_path / "fake_linter.py"
+    script.write_text(FAKE_LINTER, encoding="utf-8")
+    return lambda code, findings: [sys.executable, str(script), str(code), str(findings)]
+
+
+def test_lint_once_takes_only_a_label_and_argv(bench):
+    params = list(inspect.signature(bench.lint_once).parameters)
+    assert params == ["label", "argv"]
+
+
+@pytest.mark.parametrize(("code", "findings"), [(0, 0), (1, 3)])
+def test_lint_once_returns_the_findings_count_for_exit_0_and_1(bench, fake_linter, code, findings):
+    count = bench.lint_once("fake", fake_linter(code, findings))
+    assert count == findings
+    assert type(count) is int
+
+
+def test_lint_once_exit_2_is_an_error_even_with_a_json_array_and_read_errors(bench, fake_linter):
+    with pytest.raises(bench.BenchError, match="fake"):
+        bench.lint_once("fake", fake_linter(2, 4))
+
+
+def test_time_commands_takes_no_exit_2_allowance(bench):
+    params = list(inspect.signature(bench.time_commands).parameters)
+    assert params == ["hyperfine", "commands", "warmup", "min_runs"]
+
+
+def fake_hyperfine_run(exit_codes_by_label):
+    """A stand-in for `bench.run` that writes a hyperfine 2.x export for the `-n` labels."""
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        export = Path(cmd[cmd.index("--export-json") + 1])
+        labels = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-n"]
+        results = [
+            hyperfine2_result(
+                name=label,
+                command=label,
+                measurements=[{"exit_code": c} for c in exit_codes_by_label[label]],
+            )
+            for label in labels
+        ]
+        export.write_text(json.dumps(hyperfine2(*results)), encoding="utf-8")
+        return ""
+
+    return fake_run, calls
+
+
+def test_time_commands_accepts_exit_0_and_1(bench, monkeypatch):
+    fake_run, calls = fake_hyperfine_run({"knar": (1, 1, 0), "ruff": (0, 0, 0)})
+    monkeypatch.setattr(bench, "run", fake_run)
+    timings = bench.time_commands("hyperfine", [("knar", ["knar"]), ("ruff", ["ruff"])], 1, 3)
+    assert [t.command for t in timings] == ["knar", "ruff"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("label", ["knar", "baseline"])
+def test_time_commands_raises_when_a_timed_run_exits_2(bench, monkeypatch, label):
+    codes = {"knar": (1, 1, 1), "baseline": (1, 1, 1), "ruff": (0, 0, 0)}
+    codes[label] = (1, 2, 1)
+    fake_run, _ = fake_hyperfine_run(codes)
+    monkeypatch.setattr(bench, "run", fake_run)
+    commands = [("knar", ["knar"]), ("baseline", ["old-knar"]), ("ruff", ["ruff"])]
+    with pytest.raises(bench.BenchError, match=label):
+        bench.time_commands("hyperfine", commands, 1, 3)
+
+
+# ---------------------------------------------------------------- 7c. export_baseline (F6)
+
+GIT_ENV = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+MARKER = ".knar-bench-source"
+
+
+def git_cmd(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+        cwd=repo,
+        env={**os.environ, **GIT_ENV},
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+@pytest.fixture
+def git_repo(tmp_path, monkeypatch):
+    """A temp repository with one commit of two files: (repo, full hash)."""
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+    for key, value in GIT_ENV.items():
+        monkeypatch.setenv(key, value)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git_cmd(repo, "init", "-q")
+    (repo / "a.txt").write_text("alpha\n", encoding="utf-8")
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "b.py").write_text("x = 1\n", encoding="utf-8")
+    git_cmd(repo, "add", "a.txt", "pkg/b.py")
+    git_cmd(repo, "commit", "-q", "-m", "init")
+    return repo, git_cmd(repo, "rev-parse", "HEAD").strip()
+
+
+def registered_worktrees(repo: Path) -> list[Path]:
+    out = git_cmd(repo, "worktree", "list", "--porcelain")
+    return [
+        Path(line[len("worktree ") :]).resolve()
+        for line in out.splitlines()
+        if line.startswith("worktree ")
     ]
-    assert section.endswith("\n") and not section.endswith("\n\n")
+
+
+def assert_exported(folder: Path, full_hash: str) -> None:
+    assert (folder / "a.txt").read_text(encoding="utf-8") == "alpha\n"
+    assert (folder / "pkg" / "b.py").read_text(encoding="utf-8") == "x = 1\n"
+    assert (folder / MARKER).read_text(encoding="utf-8").strip() == full_hash
+    assert not (folder / ".git").exists()
+
+
+def test_ensure_baseline_worktree_is_gone(bench):
+    assert not hasattr(bench, "ensure_baseline_worktree")
+
+
+def test_export_baseline_into_a_fresh_folder(bench, git_repo, tmp_path):
+    repo, full_hash = git_repo
+    folder = tmp_path / "cache" / "baseline" / full_hash
+    assert bench.export_baseline(repo, full_hash, folder) == folder
+    assert_exported(folder, full_hash)
+    assert registered_worktrees(repo) == [repo.resolve()]
+
+
+def test_export_baseline_reuses_a_folder_with_the_right_marker(bench, git_repo, tmp_path):
+    repo, full_hash = git_repo
+    folder = tmp_path / "baseline" / full_hash
+    bench.export_baseline(repo, full_hash, folder)
+    (folder / "extra.txt").write_text("kept\n", encoding="utf-8")
+    assert bench.export_baseline(repo, full_hash, folder) == folder
+    assert (folder / "extra.txt").read_text(encoding="utf-8") == "kept\n"
+    assert_exported(folder, full_hash)
+
+
+def test_export_baseline_replaces_a_stale_registered_worktree(bench, git_repo, tmp_path):
+    repo, full_hash = git_repo
+    folder = tmp_path / "baseline" / full_hash
+    folder.parent.mkdir(parents=True)
+    git_cmd(repo, "worktree", "add", "--detach", str(folder), full_hash)
+    assert folder.resolve() in registered_worktrees(repo)
+    assert bench.export_baseline(repo, full_hash, folder) == folder
+    assert registered_worktrees(repo) == [repo.resolve()]
+    assert_exported(folder, full_hash)
+
+
+def test_export_baseline_refills_a_folder_with_a_wrong_marker(bench, git_repo, tmp_path):
+    repo, full_hash = git_repo
+    folder = tmp_path / "baseline" / full_hash
+    folder.mkdir(parents=True)
+    (folder / MARKER).write_text("0" * len(full_hash) + "\n", encoding="utf-8")
+    (folder / "stale.txt").write_text("old\n", encoding="utf-8")
+    (folder / "a.txt").write_text("stale content\n", encoding="utf-8")
+    assert bench.export_baseline(repo, full_hash, folder) == folder
+    assert not (folder / "stale.txt").exists()
+    assert_exported(folder, full_hash)
+    assert registered_worktrees(repo) == [repo.resolve()]
+
+
+def test_export_baseline_refills_a_folder_without_a_marker(bench, git_repo, tmp_path):
+    repo, full_hash = git_repo
+    folder = tmp_path / "baseline" / full_hash
+    folder.mkdir(parents=True)
+    (folder / "stale.txt").write_text("old\n", encoding="utf-8")
+    bench.export_baseline(repo, full_hash, folder)
+    assert not (folder / "stale.txt").exists()
+    assert_exported(folder, full_hash)
+
+
+def test_build_baseline_exports_into_the_cache(bench, monkeypatch, tmp_path):
+    monkeypatch.setenv("KNAR_BENCH_CACHE", str(tmp_path / "cache"))
+    calls = []
+
+    def fake_export(repo, full_hash, folder):
+        calls.append((repo, full_hash, folder))
+        return folder
+
+    def no_worktree(*args, **kwargs):
+        raise AssertionError("build_baseline must not create a git worktree")
+
+    monkeypatch.setattr(bench, "export_baseline", fake_export, raising=False)
+    monkeypatch.setattr(bench, "ensure_baseline_worktree", no_worktree, raising=False)
+    monkeypatch.setattr(bench, "cargo_build", lambda cwd, env=None: None)
+    full_hash = "f" * 40
+    binary = bench.build_baseline(full_hash)
+    assert calls == [(REPO_ROOT, full_hash, tmp_path / "cache" / "baseline" / full_hash)]
+    assert binary == tmp_path / "cache" / "baseline-target" / "release" / "knar"
 
 
 # ---------------------------------------------------------------- 8. render_report

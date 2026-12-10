@@ -55,6 +55,7 @@ knar/
 ├── crates/
 │   ├── knar/                 # binary: CLI, I/O, output, exit codes
 │   ├── knar_linter/          # checker, rule registry, rules, fixes
+│   │   ├── rule_docs/        # byte-identical copy of docs/rules/, embedded by Rule::docs()
 │   │   └── src/rules/
 │   │       ├── mod.rs
 │   │       ├── if_chain_to_match.rs      # KNR001
@@ -64,7 +65,7 @@ knar/
 │   ├── knar_workspace/       # config loading, file discovery, settings
 │   └── knar_python/          # re-exports of pinned ruff_* crates + helpers
 ├── resources/test/fixtures/  # Python input files per rule
-└── docs/rules/               # one .md page per rule
+└── docs/rules/               # one .md page per rule (canonical; copied to crates/knar_linter/rule_docs/)
 ```
 
 Workspace `Cargo.toml` sketch:
@@ -283,7 +284,7 @@ knar rule KNR001                 # print the rule's documentation (a code or a n
 knar rules                       # list all rules: code, name, fix, minimum Python
 ```
 
-`knar rule` prints `docs/rules/<CODE>.md` as compiled into the binary, so the two cannot drift; it takes a code (`KNR001`) or a name (`if-chain-to-match`), and an unknown one exits `2`. Both commands accept `--output-format text|json`: `knar rule --output-format json` prints `{code, name, summary, fix, min_python, docs}` with `fix` one of `none`, `sometimes`, `always` and `min_python` like `"3.10"`; `knar rules --output-format json` prints an array of the same objects without `docs`.
+`knar rule` prints `docs/rules/<CODE>.md` as compiled into the binary, so the two cannot drift: the page is canonical, `knar_linter` embeds its byte-identical copy `crates/knar_linter/rule_docs/<CODE>.md` (a packaged crate cannot reach files outside its folder), and `crates/knar_linter/tests/rule_docs.rs` fails until the copy matches; it takes a code (`KNR001`) or a name (`if-chain-to-match`), and an unknown one exits `2`. Both commands accept `--output-format text|json`: `knar rule --output-format json` prints `{code, name, summary, fix, min_python, docs}` with `fix` one of `none`, `sometimes`, `always` and `min_python` like `"3.10"`; `knar rules --output-format json` prints an array of the same objects without `docs`.
 
 **Output formats of `knar check`:**
 
@@ -299,7 +300,7 @@ $ knar check --output-format github
 
 `--select`, `--ignore` and `--extend-select` work like Ruff's: `--select` replaces the config's `select`, `--ignore` and `--extend-select` add to it. `--force-exclude` is for pre-commit, which passes files by name: a named file that discovery would skip (by `exclude`, `.gitignore` / `.ignore`, or because it is hidden) is not checked. When every named file is excluded, the run passes quietly.
 
-**Exit codes** (same as Ruff): `0` = no violations, `1` = violations found, `2` = config/IO/internal error.
+**Exit codes** (same as Ruff): `0` = no violations, `1` = violations found, `2` = config/IO/internal error. A Python file that is not valid UTF-8 is reported as a finding with no rule code at 1:1 (like a syntax error, as Ruff does), so it counts toward exit `1`, not an I/O error; `--fix` and `--diff` leave it untouched. A missing or unreadable file stays exit `2`.
 
 ### Configuration (`pyproject.toml` or `knar.toml`)
 
@@ -370,7 +371,7 @@ Only real comments count, never text inside a string. Syntax errors are never su
    - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
-   - The timings are scripted: `uv run scripts/bench.py` fetches the corpora pinned in `tests/bench/corpus.toml` (CPython `Lib/`, and Django at the same commit as `tests/e2e/corpus.toml`) into `$KNAR_BENCH_CACHE` (default `~/.cache/knar-bench`) and times, with `hyperfine` (2 warm-ups, at least 10 runs), `knar check --output-format json` from the release build against two baselines: Ruff `0.17.6` with the closest rules (`--select SIM114,SIM116,PLR1714 --no-cache`) as the speed reference, and knar built from `--baseline-ref` (default `origin/main`; the previous release tag once one exists) in a `git worktree` as the regression guard.
+   - The timings are scripted: `uv run scripts/bench.py` fetches the corpora pinned in `tests/bench/corpus.toml` (CPython `Lib/`, and Django at the same commit as `tests/e2e/corpus.toml`) into `$KNAR_BENCH_CACHE` (default `~/.cache/knar-bench`) and times, with `hyperfine` (2 warm-ups, at least 10 runs), `knar check --output-format json` from the release build against two baselines: Ruff `0.17.6` with the closest rules (`--select SIM114,SIM116,PLR1714 --no-cache`) as the speed reference, and knar built from `--baseline-ref` (default `origin/main`; the previous release tag once one exists) exported with `git archive` into the cache (no git worktree) as the regression guard.
    - It writes one markdown table per corpus (tool, files, findings, mean ± σ, ratio to the knar baseline, with the baseline ref and its short hash in the header) to `local/bench-<date>.md`, or to `--out`. `--max-ratio <x>` exits 1 when knar's mean is more than `x` times the baseline's on any corpus.
    - `.github/workflows/bench.yml` runs it by hand only (`workflow_dispatch`, inputs `baseline-ref` and `max-ratio`) and uploads the table as an artifact.
 6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.

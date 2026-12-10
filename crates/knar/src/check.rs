@@ -211,8 +211,17 @@ fn process_file(
     unsafe_fixes: bool,
 ) -> Result<FileReport> {
     let display = display_path(path);
-    let source =
-        fs::read_to_string(path).map_err(|err| anyhow!("Failed to read {display}: {err}"))?;
+    let bytes = fs::read(path).map_err(|err| anyhow!("Failed to read {display}: {err}"))?;
+    let source = match String::from_utf8(bytes) {
+        Ok(source) => source,
+        Err(err) => {
+            // Reported like a syntax error; `--fix` and `--diff` leave the file alone.
+            return Ok(FileReport {
+                findings: vec![not_utf8_finding(&display, &err.utf8_error())],
+                ..FileReport::default()
+            });
+        }
+    };
     if mode == Mode::Check {
         let map = SourceMap::new(&source);
         let findings = lint_source(path, &source, settings)
@@ -261,6 +270,19 @@ fn process_file(
         report.findings.clear();
     }
     Ok(report)
+}
+
+/// The finding of a file that is not valid UTF-8: shaped like a syntax error at 1:1.
+fn not_utf8_finding(path: &str, error: &std::str::Utf8Error) -> Finding {
+    let start = Location { row: 1, column: 1 };
+    Finding {
+        path: path.to_string(),
+        start,
+        end: start,
+        code: None,
+        message: format!("file is not valid UTF-8: {error}"),
+        fix: None,
+    }
 }
 
 /// Replaces the file at `path` with `text` all at once: the text goes to a temporary file in the

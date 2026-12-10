@@ -587,7 +587,7 @@ fn named_hidden_file_and_file_under_a_hidden_dir_are_found_without_force_exclude
 }
 
 #[test]
-fn a_hidden_dir_above_the_config_dir_does_not_make_a_file_hidden() {
+fn without_a_repository_a_hidden_dir_above_the_config_dir_force_excludes_a_named_file() {
     let tmp = project();
     let root = tmp.path();
     write(root, ".workspace/proj/knar.toml", NO_EXCLUDE_KEY);
@@ -595,8 +595,8 @@ fn a_hidden_dir_above_the_config_dir_does_not_make_a_file_hidden() {
     let deep = write(root, ".workspace/proj/pkg/b.py", "");
 
     let discovered = run(&[file.clone(), deep.clone()], true);
-    assert_eq!(discovered.files, sorted(vec![file, deep]));
-    assert!(discovered.excluded.is_empty(), "{:?}", discovered.excluded);
+    assert!(discovered.files.is_empty(), "{:?}", discovered.files);
+    assert_eq!(discovered.excluded, sorted(vec![file, deep]));
 }
 
 #[test]
