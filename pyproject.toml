@@ -22,6 +22,8 @@ Issues = "https://github.com/yogaxpto/knar/issues"
 [tool.maturin]
 bindings = "bin"
 manifest-path = "crates/knar/Cargo.toml"
+# `knar_linter` embeds the rule docs with `include_str!`: the sdist must carry them to build.
+include = [{ path = "docs/rules/*.md", format = "sdist" }]
 
 [tool.ruff]
 target-version = "py310"

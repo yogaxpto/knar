@@ -25,7 +25,13 @@ match status:
 
 knar follows the same idea as [Ruff](https://github.com/astral-sh/ruff): a tool built in Rust so that Python projects work better. It is fast, ships as a single binary installable with `pip` or `uv`, and is configured from `pyproject.toml` or `knar.toml`. It only offers a fix when the rewrite provably keeps the code's behaviour.
 
-**Status:** early development. `knar check` finds the Python files under the given paths and reports syntax errors (text or JSON). It ships KNR001 (`if-chain-to-match`) and KNR002 (`isinstance-chain-to-match`) with `--fix`, `--unsafe-fixes` and `--diff`; their safe fixes are proved by a differential test harness. The published `0.0.0` releases are placeholders.
+**Status:** early development. `knar check` finds the Python files under the given paths and reports findings and syntax errors as text, concise, JSON or GitHub Actions annotations (`--output-format text|concise|json|github`). It ships KNR001 (`if-chain-to-match`) and KNR002 (`isinstance-chain-to-match`) with `--fix`, `--unsafe-fixes` and `--diff`; their safe fixes are proved by a differential test harness. `knar rules` lists the rules and `knar rule KNR001` prints a rule's documentation. The published `0.0.0` releases are placeholders.
+
+In CI, `knar check --output-format github` puts each finding inline on the pull request's diff and still exits `1` when there are findings:
+
+```yaml
+- run: knar check --output-format github
+```
 
 ## Configuration
 

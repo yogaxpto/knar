@@ -13,6 +13,23 @@ pub enum FixAvailability {
     Always,
 }
 
+impl FixAvailability {
+    /// The lower-case name of the variant: `none`, `sometimes` or `always`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FixAvailability::None => "none",
+            FixAvailability::Sometimes => "sometimes",
+            FixAvailability::Always => "always",
+        }
+    }
+}
+
+impl std::fmt::Display for FixAvailability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Generates the `Rule` enum and its metadata accessors from one entry per rule:
 /// `(Variant, "KNR001", "rule-name", "summary text", FixAvailability::X, PythonVersion::PYxy),`.
 macro_rules! define_rules {
@@ -90,6 +107,19 @@ macro_rules! define_rules {
             pub fn min_python_version(self) -> knar_python::ast::PythonVersion {
                 match self {
                     $(Rule::$variant => $min_version,)*
+                }
+            }
+
+            /// The rule's documentation page: the exact bytes of `docs/rules/<CODE>.md`,
+            /// embedded at compile time.
+            pub fn docs(self) -> &'static str {
+                match self {
+                    $(Rule::$variant => include_str!(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../docs/rules/",
+                        $code,
+                        ".md"
+                    )),)*
                 }
             }
         }
@@ -322,6 +352,14 @@ mod one_rule {
         assert_eq!(Rule::Alpha.fix_availability(), FixAvailability::None);
         assert_eq!(Rule::Alpha.min_python_version(), PythonVersion::PY37);
     }
+
+    #[test]
+    fn docs_are_the_page_named_by_the_code() {
+        assert_eq!(
+            Rule::Alpha.docs(),
+            include_str!("../../../docs/rules/KNR001.md")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -372,5 +410,17 @@ mod two_rules {
         assert_eq!(Rule::Alpha.min_python_version(), PythonVersion::PY39);
         assert_eq!(Rule::Beta.fix_availability(), FixAvailability::Sometimes);
         assert_eq!(Rule::Beta.min_python_version(), PythonVersion::PY312);
+    }
+
+    #[test]
+    fn each_rule_embeds_the_page_named_by_its_own_code() {
+        assert_eq!(
+            Rule::Alpha.docs(),
+            include_str!("../../../docs/rules/KNR001.md")
+        );
+        assert_eq!(
+            Rule::Beta.docs(),
+            include_str!("../../../docs/rules/KNR002.md")
+        );
     }
 }
