@@ -279,8 +279,22 @@ knar check --select KNR001       # replaces the config's select (comma-separated
 knar check --ignore KNR002       # adds to the config's ignore
 knar check --extend-select KNR002  # adds to the config's select
 knar check --force-exclude a.py  # skip named files that discovery would skip
-knar rule KNR001                 # print the rule's documentation
-knar rules                       # list all rules
+knar rule KNR001                 # print the rule's documentation (a code or a name)
+knar rules                       # list all rules: code, name, fix, minimum Python
+```
+
+`knar rule` prints `docs/rules/<CODE>.md` as compiled into the binary, so the two cannot drift; it takes a code (`KNR001`) or a name (`if-chain-to-match`), and an unknown one exits `2`. Both commands accept `--output-format text|json`: `knar rule --output-format json` prints `{code, name, summary, fix, min_python, docs}` with `fix` one of `none`, `sometimes`, `always` and `min_python` like `"3.10"`; `knar rules --output-format json` prints an array of the same objects without `docs`.
+
+**Output formats of `knar check`:**
+
+- `text` (default): `path:row:col: CODE [*] message` per finding, `[*]` when `--fix` would apply its fix under the current flags, then `Found N errors.` and the fix hints.
+- `concise`: the same one-line-per-finding report and summary (text prints no code frame yet, so the two are identical today).
+- `json`: an array of `{code, message, filename, location, end_location, fix}`; a syntax error has `code: null`.
+- `github`: one GitHub Actions workflow command per finding, so CI puts the findings inline on the PR diff; no summary, same exit codes. Values are escaped as Actions requires (`%`, `\r`, `\n`, and `:` / `,` in properties); a syntax error is titled `knar (syntax error)`.
+
+```text
+$ knar check --output-format github
+::error title=knar (KNR002),file=app.py,line=2,col=5,endLine=2,endColumn=27::app.py:2:5: KNR002 Convert `isinstance` chain on `x` to `match`
 ```
 
 `--select`, `--ignore` and `--extend-select` work like Ruff's: `--select` replaces the config's `select`, `--ignore` and `--extend-select` add to it. `--force-exclude` is for pre-commit, which passes files by name: a named file that discovery would skip (by `exclude`, `.gitignore` / `.ignore`, or because it is hidden) is not checked. When every named file is excluded, the run passes quietly.
@@ -428,7 +442,7 @@ manifest-path = "crates/knar/Cargo.toml"
 
 **M3: Config and polish (v0.2)**
 - [x] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
-- [ ] `knar rule <CODE>` docs, `github` output format.
+- [x] `knar rule <CODE>` docs, `github` output format.
 - [ ] Ecosystem benchmark versus a baseline (e.g. time to lint CPython `Lib/`).
 
 **M4: Structural patterns (v0.3+)**

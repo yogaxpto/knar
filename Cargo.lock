@@ -450,6 +450,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "insta",
  "knar_diagnostics",
  "knar_linter",
  "knar_workspace",

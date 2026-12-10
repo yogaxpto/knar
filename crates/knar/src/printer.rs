@@ -1,4 +1,7 @@
-//! The report: text and JSON.
+//! The report: text, JSON, GitHub Actions annotations and concise.
+//!
+//! `concise` is `text` today (the text report has no code frame), so both share one
+//! implementation; the two stay separate formats so that `text` can grow a frame later.
 
 use std::io::{self, BufWriter, Write};
 
@@ -25,8 +28,9 @@ pub struct Summary {
 /// the report quietly.
 pub fn print(format: OutputFormat, findings: &[Finding], summary: &Summary) -> Result<()> {
     write_stdout(|out| match format {
-        OutputFormat::Text => print_text(out, findings, summary),
+        OutputFormat::Text | OutputFormat::Concise => print_text(out, findings, summary),
         OutputFormat::Json => print_json(out, findings),
+        OutputFormat::Github => print_github(out, findings),
     })
 }
 
@@ -41,7 +45,8 @@ pub fn print_diffs(diffs: &[String]) -> Result<()> {
     })
 }
 
-fn write_stdout(
+/// Writes to stdout through a buffer; a closed stdout ends quietly.
+pub(crate) fn write_stdout(
     write: impl FnOnce(&mut BufWriter<io::StdoutLock<'static>>) -> io::Result<()>,
 ) -> Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
@@ -164,6 +169,51 @@ fn print_text(out: &mut impl Write, findings: &[Finding], summary: &Summary) -> 
     Ok(())
 }
 
+/// Escapes the data of a workflow command (the text after `::`).
+fn escape_data(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A")
+}
+
+/// Escapes a property value of a workflow command (`title`, `file`).
+fn escape_property(value: &str) -> String {
+    escape_data(value).replace(':', "%3A").replace(',', "%2C")
+}
+
+/// One `::error` annotation per finding; nothing when there are none.
+fn print_github(out: &mut impl Write, findings: &[Finding]) -> io::Result<()> {
+    for finding in findings {
+        let (row, column) = (finding.start.row, finding.start.column);
+        let (end_row, end_column) = (finding.end.row, finding.end.column);
+        let (title, message) = match finding.code {
+            Some(code) => (
+                format!("knar ({code})"),
+                format!(
+                    "{}:{row}:{column}: {code} {}",
+                    finding.path, finding.message
+                ),
+            ),
+            None => (
+                "knar (syntax error)".to_string(),
+                format!(
+                    "{}:{row}:{column}: SyntaxError: {}",
+                    finding.path, finding.message
+                ),
+            ),
+        };
+        writeln!(
+            out,
+            "::error title={},file={},line={row},col={column},endLine={end_row},endColumn={end_column}::{}",
+            escape_property(&title),
+            escape_property(&finding.path),
+            escape_data(&message),
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct JsonLocation {
     row: usize,
@@ -248,7 +298,7 @@ mod tests {
     use knar_diagnostics::{Applicability, Location};
     use serde_json::{Value, json};
 
-    use super::{Summary, print_json, print_text};
+    use super::{Summary, escape_data, escape_property, print_github, print_json, print_text};
     use crate::check::{Finding, FindingEdit, FindingFix};
 
     const HINT: &str = "[*] 1 fixable with the `--fix` option.\n";
@@ -780,6 +830,38 @@ mod tests {
             ..Summary::default()
         };
         assert_eq!(text_with(&[], summary), "");
+    }
+
+    // GitHub
+
+    #[test]
+    fn github_data_escapes_percent_and_line_breaks_only() {
+        assert_eq!(escape_data("a%b\r\nc:d,e"), "a%25b%0D%0Ac:d,e");
+    }
+
+    #[test]
+    fn github_property_also_escapes_colon_and_comma() {
+        assert_eq!(escape_property("a%b\r\nc:d,e"), "a%25b%0D%0Ac%3Ad%2Ce");
+    }
+
+    #[test]
+    fn github_annotates_a_rule_finding_and_a_syntax_error() {
+        let mut out = Vec::new();
+        print_github(&mut out, &[rule_finding(None), syntax_error()]).expect("writes");
+        assert_eq!(
+            String::from_utf8(out).expect("UTF-8"),
+            "::error title=knar (KNR001),file=a.py,line=1,col=1,endLine=1,endColumn=18\
+             ::a.py:1:1: KNR001 Convert `if`/`elif` chain on `status` to `match`\n\
+             ::error title=knar (syntax error),file=b.py,line=3,col=8,endLine=3,endColumn=9\
+             ::b.py:3:8: SyntaxError: Expected an expression\n"
+        );
+    }
+
+    #[test]
+    fn github_prints_nothing_without_findings() {
+        let mut out = Vec::new();
+        print_github(&mut out, &[]).expect("writes");
+        assert!(out.is_empty());
     }
 
     // Json

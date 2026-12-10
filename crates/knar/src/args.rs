@@ -17,6 +17,38 @@ pub struct Cli {
 pub enum Command {
     /// Check Python files for violations.
     Check(CheckArgs),
+
+    /// Print the documentation of a rule, by code or by name.
+    Rule(RuleArgs),
+
+    /// List every rule with its fix availability and minimum Python version.
+    Rules(RulesArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RuleArgs {
+    /// The rule's code (`KNR001`) or kebab-case name (`if-chain-to-match`).
+    pub rule: String,
+
+    /// The format of the output.
+    #[arg(long, value_enum, default_value_t = RuleOutputFormat::Text)]
+    pub output_format: RuleOutputFormat,
+}
+
+#[derive(Debug, Args)]
+pub struct RulesArgs {
+    /// The format of the output.
+    #[arg(long, value_enum, default_value_t = RuleOutputFormat::Text)]
+    pub output_format: RuleOutputFormat,
+}
+
+/// The values `--output-format` accepts on `rule` and `rules`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RuleOutputFormat {
+    /// The page, or one line per rule.
+    Text,
+    /// A JSON object (`rule`) or array (`rules`) with the rule metadata.
+    Json,
 }
 
 #[derive(Debug, Args)]
@@ -73,8 +105,14 @@ fn parse_selector(value: &str) -> Result<String, String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum OutputFormat {
+    /// One line per finding and a summary, with `[*]` marking the fixable ones.
     Text,
+    /// A JSON array of the findings, with their fixes.
     Json,
+    /// GitHub Actions workflow commands: one `::error` annotation per finding.
+    Github,
+    /// One line per finding and the same summary as `text`.
+    Concise,
 }
 
 /// The values `--target-version` accepts.
