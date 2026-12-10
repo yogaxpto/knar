@@ -379,7 +379,6 @@ manifest-path = "crates/knar/Cargo.toml"
 - [x] KNR001 fix with text edits, re-parse guard, `--fix` / `--diff`.
 - [x] Differential test harness.
 - [x] KNR002 (isinstance chains).
-- [ ] Release via maturin and add the pre-commit hook.
 
 **M3: Config and polish (v0.2)**
 - [ ] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
@@ -394,6 +393,7 @@ manifest-path = "crates/knar/Cargo.toml"
 **Later**
 - [ ] LSP server (`knar server`) for editor integration.
 - [ ] Optional type-aware rules (exhaustiveness over `Enum`/`Literal`).
+- [ ] Release via maturin and add the pre-commit hook.
 
 ---
 
