@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 ignore = { workspace = true }
+knar_linter = { path = "../knar_linter" }
 knar_python = { path = "../knar_python" }
 thiserror = { workspace = true }
 toml = { workspace = true }

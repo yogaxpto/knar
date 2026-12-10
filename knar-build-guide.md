@@ -245,11 +245,11 @@ match status:
         fail(status)
 ```
 
-**KNR002 trigger:** an `if` with at least 3 arms where every condition is `isinstance(x, C)` on the *same* subject, with `C` a class name, a dotted name or a literal tuple of them (or an `or` of these), and an optional `else`. The fix is a `match` with `case C():` patterns. Its full conditions are on `docs/rules/KNR002.md`.
+**KNR002 trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and the `else`, where every condition is `isinstance(x, C)` on the *same* subject, with `C` a class name, a dotted name or a literal tuple of them (or an `or` of these), and an optional `else`. The fix is a `match` with `case C():` patterns. Its full conditions are on `docs/rules/KNR002.md`.
 
 **KNR002: bail out (don't report) when:**
 1. **Target version < 3.10.**
-2. **Fewer than 3 arms.**
+2. **Fewer than `min-branches` arms** (default 3; `[tool.knar.rules.isinstance-chain-to-match] min-branches`).
 3. **Subject is not a plain name or attribute chain**, or differs between branches.
 4. **`isinstance` is called another way:** an attribute (`builtins.isinstance`), keyword arguments, `*args`, or not exactly two arguments.
 5. **The second argument is not a class name or a non-empty tuple of them:** a call, a subscript, a starred item, a nested tuple, the empty tuple, or a union (`int | str`).
@@ -273,27 +273,65 @@ knar check --fix                 # apply safe fixes
 knar check --fix --unsafe-fixes  # also apply unsafe fixes
 knar check --diff                # show fixes as a unified diff, write nothing
 knar check --output-format json  # text | json | github | concise
+knar check --target-version py39 # beats the config and requires-python
+knar check --select KNR001       # replaces the config's select (comma-separated, repeatable)
+knar check --ignore KNR002       # adds to the config's ignore
+knar check --extend-select KNR002  # adds to the config's select
+knar check --force-exclude a.py  # skip named files that discovery would skip
 knar rule KNR001                 # print the rule's documentation
 knar rules                       # list all rules
 ```
 
+`--select`, `--ignore` and `--extend-select` work like Ruff's: `--select` replaces the config's `select`, `--ignore` and `--extend-select` add to it. `--force-exclude` is for pre-commit, which passes files by name: a named file that discovery would skip (by `exclude`, `.gitignore` / `.ignore`, or because it is hidden) is not checked. When every named file is excluded, the run passes quietly.
+
 **Exit codes** (same as Ruff): `0` = no violations, `1` = violations found, `2` = config/IO/internal error.
 
-### Configuration (`pyproject.toml`)
+### Configuration (`pyproject.toml` or `knar.toml`)
+
+For each file, knar walks up from the file's directory (that directory first) to the first directory holding a `knar.toml` or a `pyproject.toml`. That file configures it; nothing is merged from configs further up. When both are in one directory, `knar.toml` wins, and `requires-python` is still read from the `pyproject.toml` beside it. A `pyproject.toml` without `[tool.knar]` means the defaults. Paths and patterns are relative to the config file's directory.
 
 ```toml
+# pyproject.toml
 [tool.knar]
 target-version = "py312"     # falls back to [project].requires-python
 select = ["KNR0"]            # prefix matching, like Ruff
-ignore = ["KNR005"]
-exclude = ["migrations/"]
+ignore = ["KNR002"]
+extend-exclude = ["migrations/"]
 
 [tool.knar.rules.if-chain-to-match]
 min-branches = 3
 
 [tool.knar.per-file-ignores]
-"tests/**" = ["KNR101"]
+"tests/**" = ["KNR002"]
 ```
+
+A `knar.toml` takes the same keys at the top level, with no `[tool.knar]` header:
+
+```toml
+# knar.toml
+target-version = "py312"
+select = ["KNR0"]
+ignore = ["KNR002"]
+extend-exclude = ["migrations/"]
+
+[rules.if-chain-to-match]
+min-branches = 3
+
+[per-file-ignores]
+"tests/**" = ["KNR002"]
+```
+
+**Keys**
+
+- `target-version`: `py37` to `py314`. Precedence: `--target-version`, then `target-version`, then the lower bound of `[project].requires-python`, then `py310`.
+- `select`: the rules to run, by code prefix or `ALL`. Default: every rule.
+- `ignore`: the rules to skip. At equal specificity `ignore` wins; otherwise the more specific selector wins (`select = ["KNR001"]` with `ignore = ["KNR0"]` keeps KNR001). An unknown selector is an error.
+- `exclude`: gitignore-style patterns of paths to skip. It replaces the default list: `__pypackages__`, `_build`, `buck-out`, `build`, `dist`, `node_modules`, `site-packages`, `venv`.
+- `extend-exclude`: patterns added to `exclude` (or to the default list).
+- `per-file-ignores`: a table of gitignore-style pattern to the selectors that matching files skip.
+- `rules.if-chain-to-match.min-branches` and `rules.isinstance-chain-to-match.min-branches`: the fewest arms a chain needs to be reported, counting the `if`, every `elif` and the `else`. An integer, at least 2; default 3.
+
+Hidden files and directories, and paths listed in `.gitignore` / `.ignore`, are always skipped. A file named on the command line is still checked unless `--force-exclude` is given. Unknown keys, wrong types and unknown rule names are errors: exit 2 with `` error: <file>: `<key path>`: <message> ``.
 
 Suppression comment: `# noqa: KNR001`, same syntax as Ruff. If you want, accept `# knar: ignore[KNR001]` too.
 

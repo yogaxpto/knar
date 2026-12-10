@@ -1,16 +1,15 @@
 //! `knar check`: discovery, parallel linting and the exit status.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
 use knar_diagnostics::{Applicability, Diagnostic, Location};
-use knar_linter::{
-    DEFAULT_TARGET_VERSION, FixResult, LinterSettings, PythonVersion, SourceMap, fix_source,
-    lint_source,
-};
+use knar_linter::{FixResult, LinterSettings, SourceMap, fix_source, lint_source};
+use knar_workspace::{CliOverrides, ProjectConfig, Resolver, discover_with};
 use rayon::prelude::*;
 use similar::TextDiff;
 
@@ -63,7 +62,13 @@ impl From<Status> for std::process::ExitCode {
 }
 
 pub fn check(args: &CheckArgs) -> Result<Status> {
-    let discovered = match knar_workspace::discover(&args.paths) {
+    let resolver = Resolver::new(CliOverrides {
+        target_version: args.target_version.map(Into::into),
+        select: args.select.clone(),
+        ignore: args.ignore.clone(),
+        extend_select: args.extend_select.clone(),
+    });
+    let discovered = match discover_with(&args.paths, &resolver, args.force_exclude) {
         Ok(discovered) => discovered,
         Err(err) => {
             eprintln!("error: {err}");
@@ -75,37 +80,35 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
         eprintln!("error: {err}");
         failed = true;
     }
-    let mut files = discovered.files;
-    if files.is_empty() && !failed {
+    if discovered.files.is_empty() && discovered.errors.is_empty() && discovered.excluded.is_empty()
+    {
         eprintln!("warning: No Python files found");
     }
 
-    // The target version of every file: the flag, else the `requires-python` of the
-    // file's directory, resolved once per directory.
-    let flag: Option<PythonVersion> = args.target_version.map(Into::into);
-    let mut versions: BTreeMap<PathBuf, Option<PythonVersion>> = BTreeMap::new();
-    if flag.is_none() {
-        let mut failed_dirs = Vec::new();
-        for path in &files {
-            let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
-            if versions.contains_key(&dir) || failed_dirs.contains(&dir) {
-                continue;
-            }
-            match knar_workspace::requires_python(&dir, DEFAULT_TARGET_VERSION) {
-                Ok(version) => {
-                    versions.insert(dir, version);
-                }
+    // The settings of every file, resolved once per directory. A config that fails is reported
+    // once and the files it governs are dropped.
+    let mut configs: HashMap<PathBuf, Option<Arc<ProjectConfig>>> = HashMap::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    let mut files: Vec<(PathBuf, LinterSettings)> = Vec::new();
+    for path in discovered.files {
+        let dir = path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let config = configs
+            .entry(dir)
+            .or_insert_with_key(|dir| match resolver.resolve(dir) {
+                Ok(config) => Some(config),
                 Err(err) => {
-                    eprintln!("error: {err}");
+                    let message = err.to_string();
+                    if reported.insert(message.clone()) {
+                        eprintln!("error: {message}");
+                    }
                     failed = true;
-                    failed_dirs.push(dir);
+                    None
                 }
-            }
+            });
+        if let Some(config) = config {
+            let settings = config.settings_for(&path);
+            files.push((path, settings));
         }
-        files.retain(|path| {
-            let dir = path.parent().unwrap_or(Path::new(""));
-            versions.contains_key(dir)
-        });
     }
 
     let mode = if args.diff {
@@ -117,22 +120,7 @@ pub fn check(args: &CheckArgs) -> Result<Status> {
     };
     let results: Vec<Result<FileReport>> = files
         .par_iter()
-        .map(|path| {
-            let version = flag
-                .or_else(|| {
-                    let dir = path.parent().unwrap_or(Path::new(""));
-                    versions.get(dir).copied().flatten()
-                })
-                .unwrap_or(DEFAULT_TARGET_VERSION);
-            process_file(
-                path,
-                &LinterSettings {
-                    target_version: version,
-                },
-                mode,
-                args.unsafe_fixes,
-            )
-        })
+        .map(|(path, settings)| process_file(path, settings, mode, args.unsafe_fixes))
         .collect();
 
     let mut findings = Vec::new();

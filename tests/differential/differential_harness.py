@@ -42,7 +42,8 @@ class RuleFixture:
     modules `knr001_original`, `knr001_fixed`, `knr001_unsafe_fixed` and the temp directory
     `knr001-harness-*`. `methods`: also list the methods of top-level classes as cases, named
     `"Class.method"`. `knar_args`: extra arguments of every knar run, e.g. `("--target-version",
-    "py310")`.
+    "py310")`. `config`: the text of a `knar.toml` written into the rule's temp directory, above
+    every copy knar runs on, so every run of the rule reads it; empty writes none (knar's defaults).
     """
 
     code: str
@@ -50,6 +51,7 @@ class RuleFixture:
     module_prefix: str
     methods: bool = False
     knar_args: tuple[str, ...] = ()
+    config: str = ""
 
     @property
     def expect_marker(self) -> re.Pattern[str]:
@@ -175,6 +177,25 @@ def case_for(rule: RuleFixture, name: str) -> Case:
     return _case(rule, name, rule.any_marker)
 
 
+def ok_chain_lines(rule: RuleFixture) -> frozenset[int]:
+    """The lines of the `if` below each `# ok: <reason>` marker of the rule's functions (and
+    methods, when the rule lists them)."""
+    marked = {line for name in functions(rule) for line in case_for(rule, name).chain_lines}
+    expected = {line for case in _expect_cases(rule) for line in case.chain_lines}
+    return frozenset(marked - expected)
+
+
+def chain_arm_count(rule: RuleFixture, line: int) -> int:
+    """The arms of the fixture chain whose `if` is on `line`: the `if`, each `elif` and a final
+    `else`. Raises `KeyError` when no `if` starts on that line."""
+    tree = ast.parse(fixture_text(rule))
+    heads = {node.lineno: node for node in ast.walk(tree) if isinstance(node, ast.If)}
+    if line not in heads:
+        raise KeyError(f"no `if` on line {line} of {rule.fixture.name}")
+    nodes = chain_nodes(heads[line], fixture_lines(rule))
+    return len(nodes) + (1 if nodes[-1].orelse else 0)
+
+
 # ---------------------------------------------------------------------------------------------
 # Running knar on copies of the fixture
 # ---------------------------------------------------------------------------------------------
@@ -182,8 +203,11 @@ def case_for(rule: RuleFixture, name: str) -> Case:
 
 @functools.lru_cache(maxsize=None)
 def workdir(rule: RuleFixture) -> Path:
+    """The rule's temp directory, holding its `knar.toml` when `rule.config` is set."""
     path = Path(tempfile.mkdtemp(prefix=f"{rule.module_prefix}-harness-"))
     atexit.register(shutil.rmtree, path, ignore_errors=True)
+    if rule.config:
+        (path / "knar.toml").write_text(rule.config, encoding="utf-8")
     return path
 
 

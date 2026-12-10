@@ -1,4 +1,4 @@
-//! Reading `requires-python` from the nearest `pyproject.toml`.
+//! Reading `requires-python` from the nearest `pyproject.toml`, and the errors of reading config.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -11,14 +11,22 @@ use knar_python::ast::PythonVersion;
 pub struct InvalidRequiresPython(pub String);
 
 /// Why the configuration could not be read.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConfigError {
-    /// A `pyproject.toml` was found but could not be read.
+    /// A configuration file was found but could not be read.
     #[error("{}: Failed to read: {message}", path.display())]
     Read { path: PathBuf, message: String },
-    /// A `pyproject.toml` is not valid TOML.
+    /// A configuration file is not valid TOML.
     #[error("{}: Invalid TOML: {message}", path.display())]
     Toml { path: PathBuf, message: String },
+    /// A setting of `knar.toml` or `[tool.knar]` is wrong. `key` is the dotted key path, with the
+    /// `tool.knar.` prefix in a `pyproject.toml`.
+    #[error("{}: `{key}`: {message}", path.display())]
+    Invalid {
+        path: PathBuf,
+        key: String,
+        message: String,
+    },
     /// `[project].requires-python` is not a valid specifier set. `value` is the raw string, or the
     /// TOML type name when the value is not a string.
     #[error("{}: Invalid `requires-python`: {value}", path.display())]
@@ -229,7 +237,7 @@ pub fn requires_python(
 }
 
 /// `dir` joined to the current directory when relative, with `.` and `..` resolved textually.
-fn absolute(dir: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn absolute(dir: &Path) -> std::io::Result<PathBuf> {
     let mut path = if dir.is_absolute() {
         PathBuf::new()
     } else {
@@ -247,20 +255,33 @@ fn absolute(dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
-fn read_requires_python(
-    path: &Path,
-    default: PythonVersion,
-) -> Result<Option<PythonVersion>, ConfigError> {
+/// Reads `path` as a TOML table.
+pub(crate) fn read_table(path: &Path) -> Result<toml::Table, ConfigError> {
     let content = fs::read_to_string(path).map_err(|error| ConfigError::Read {
         path: path.to_path_buf(),
         message: error.to_string(),
     })?;
-    let table = content
+    content
         .parse::<toml::Table>()
         .map_err(|error| ConfigError::Toml {
             path: path.to_path_buf(),
             message: error.to_string(),
-        })?;
+        })
+}
+
+pub(crate) fn read_requires_python(
+    path: &Path,
+    default: PythonVersion,
+) -> Result<Option<PythonVersion>, ConfigError> {
+    requires_python_of(path, &read_table(path)?, default)
+}
+
+/// The lower bound of `[project].requires-python` in `table`, the parsed content of `path`.
+pub(crate) fn requires_python_of(
+    path: &Path,
+    table: &toml::Table,
+    default: PythonVersion,
+) -> Result<Option<PythonVersion>, ConfigError> {
     let Some(value) = table
         .get("project")
         .and_then(toml::Value::as_table)

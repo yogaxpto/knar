@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use knar_linter::PythonVersion;
+use knar_linter::{PythonVersion, Rule};
 
 /// A fast Python linter for cleaner control flow, written in Rust.
 #[derive(Debug, Parser)]
@@ -28,8 +28,8 @@ pub struct CheckArgs {
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     pub output_format: OutputFormat,
 
-    /// The Python version to target, e.g. `py310` (default: the lower bound of the
-    /// nearest `pyproject.toml`'s `requires-python`, else `py310`).
+    /// The Python version to target, e.g. `py310`. Beats the config's `target-version`, then the
+    /// lower bound of `requires-python`, then `py310`.
     #[arg(long, value_enum)]
     pub target_version: Option<TargetVersion>,
 
@@ -44,6 +44,31 @@ pub struct CheckArgs {
     /// Print the fixes as a unified diff and write nothing (wins over `--fix`).
     #[arg(long)]
     pub diff: bool,
+
+    /// Rules or prefixes to enable, comma-separated; replaces the config's `select`.
+    #[arg(long, value_delimiter = ',', value_name = "RULE_CODE", value_parser = parse_selector)]
+    pub select: Option<Vec<String>>,
+
+    /// Rules or prefixes to disable, comma-separated; adds to the config's `ignore`.
+    #[arg(long, value_delimiter = ',', value_name = "RULE_CODE", value_parser = parse_selector)]
+    pub ignore: Vec<String>,
+
+    /// Rules or prefixes to enable on top of the selection, comma-separated.
+    #[arg(long, value_delimiter = ',', value_name = "RULE_CODE", value_parser = parse_selector)]
+    pub extend_select: Vec<String>,
+
+    /// Skip named files that the config's `exclude`, `.gitignore` or hidden paths would skip.
+    #[arg(long)]
+    pub force_exclude: bool,
+}
+
+/// A rule selector: `ALL`, a rule code or a prefix of one.
+fn parse_selector(value: &str) -> Result<String, String> {
+    if Rule::matching(value).is_empty() {
+        Err(format!("unknown rule selector `{value}`"))
+    } else {
+        Ok(value.to_string())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

@@ -36,8 +36,7 @@ use knar_python::trivia::CommentRanges;
 use crate::checker::Checker;
 use crate::registry::Rule;
 use crate::rules::match_chain::{
-    self, CasePattern, MIN_ARMS, PatternKind, TextBailOut, conditions, dotted_text, flatten_or,
-    match_fix,
+    self, CasePattern, PatternKind, TextBailOut, conditions, dotted_text, flatten_or, match_fix,
 };
 
 mod bindings;
@@ -91,8 +90,17 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
     let Some(bindings) = checker.module_bindings() else {
         return;
     };
-    let Some(diagnostic) = analyze(stmt, checker.source(), checker.comment_ranges(), bindings)
-    else {
+    let min_branches = checker
+        .rule_options()
+        .isinstance_chain_to_match
+        .min_branches;
+    let Some(diagnostic) = analyze(
+        stmt,
+        checker.source(),
+        checker.comment_ranges(),
+        bindings,
+        min_branches,
+    ) else {
         return;
     };
     checker.report(diagnostic);
@@ -104,8 +112,9 @@ fn analyze(
     source: &str,
     comment_ranges: &CommentRanges,
     bindings: &ModuleBindings,
+    min_branches: usize,
 ) -> Option<Diagnostic> {
-    if stmt.elif_else_clauses.len() + 1 < MIN_ARMS {
+    if stmt.elif_else_clauses.len() + 1 < min_branches {
         return None;
     }
     let chain = parse_chain(stmt)?;

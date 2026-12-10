@@ -29,6 +29,27 @@ macro_rules! define_rules {
                 &[$(Rule::$variant,)*]
             }
 
+            /// The rule with this exact kebab-case name.
+            pub fn from_name(name: &str) -> Option<Rule> {
+                Self::all().iter().copied().find(|rule| rule.name() == name)
+            }
+
+            /// The rules a selector names: `ALL` is every rule, anything else the rules whose code
+            /// starts with it (case-sensitive). An empty result means the selector is unknown.
+            pub fn matching(selector: &str) -> Vec<Rule> {
+                if selector == "ALL" {
+                    return Self::all().to_vec();
+                }
+                if selector.is_empty() {
+                    return Vec::new();
+                }
+                Self::all()
+                    .iter()
+                    .copied()
+                    .filter(|rule| rule.code().as_str().starts_with(selector))
+                    .collect()
+            }
+
             /// The rule with this exact code.
             pub fn from_code(code: &str) -> Option<Rule> {
                 Self::all()
@@ -164,6 +185,99 @@ mod tests {
             assert_eq!(Rule::from_code(rule.code().as_str()), Some(rule));
         }
     }
+
+    // from_name
+
+    #[test]
+    fn from_name_finds_each_rule_by_its_kebab_name() {
+        assert_eq!(
+            Rule::from_name("if-chain-to-match"),
+            Some(Rule::IfChainToMatch)
+        );
+        assert_eq!(
+            Rule::from_name("isinstance-chain-to-match"),
+            Some(Rule::IsinstanceChainToMatch)
+        );
+    }
+
+    #[test]
+    fn from_name_is_none_for_an_unknown_name_and_for_a_code() {
+        assert_eq!(Rule::from_name("no-such-rule"), None);
+        assert_eq!(Rule::from_name("KNR001"), None);
+        assert_eq!(Rule::from_name("KNR002"), None);
+        assert_eq!(Rule::from_name(""), None);
+        assert_eq!(Rule::from_name("if_chain_to_match"), None);
+        assert_eq!(Rule::from_name("IF-CHAIN-TO-MATCH"), None);
+        assert_eq!(Rule::from_name("if-chain-to-match "), None);
+    }
+
+    #[test]
+    fn every_registered_rule_round_trips_through_its_name() {
+        for &rule in Rule::all() {
+            assert_eq!(Rule::from_name(rule.name()), Some(rule));
+        }
+    }
+
+    // matching
+
+    #[test]
+    fn matching_a_shared_prefix_selects_both_rules() {
+        assert_eq!(
+            Rule::matching("KNR0"),
+            vec![Rule::IfChainToMatch, Rule::IsinstanceChainToMatch]
+        );
+        assert_eq!(
+            Rule::matching("KNR"),
+            vec![Rule::IfChainToMatch, Rule::IsinstanceChainToMatch]
+        );
+        assert_eq!(
+            Rule::matching("K"),
+            vec![Rule::IfChainToMatch, Rule::IsinstanceChainToMatch]
+        );
+    }
+
+    #[test]
+    fn matching_a_full_code_selects_that_rule_only() {
+        assert_eq!(Rule::matching("KNR001"), vec![Rule::IfChainToMatch]);
+        assert_eq!(Rule::matching("KNR002"), vec![Rule::IsinstanceChainToMatch]);
+    }
+
+    #[test]
+    fn matching_a_longer_prefix_selects_the_rule_it_starts() {
+        assert_eq!(Rule::matching("KNR00"), Rule::matching("KNR0"));
+        assert_eq!(Rule::matching("KNR002"), vec![Rule::IsinstanceChainToMatch]);
+    }
+
+    #[test]
+    fn matching_all_selects_every_rule() {
+        assert_eq!(Rule::matching("ALL"), Rule::all().to_vec());
+    }
+
+    #[test]
+    fn matching_an_unknown_selector_is_empty() {
+        assert_eq!(Rule::matching("KNR9"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("KNR003"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("KNR0010"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("E501"), Vec::<Rule>::new());
+    }
+
+    #[test]
+    fn matching_an_empty_selector_is_empty() {
+        assert_eq!(Rule::matching(""), Vec::<Rule>::new());
+    }
+
+    #[test]
+    fn matching_is_case_sensitive() {
+        assert_eq!(Rule::matching("knr001"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("knr"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("all"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching("All"), Vec::<Rule>::new());
+    }
+
+    #[test]
+    fn matching_does_not_take_a_rule_name() {
+        assert_eq!(Rule::matching("if-chain-to-match"), Vec::<Rule>::new());
+    }
 }
 
 #[cfg(test)]
@@ -187,6 +301,16 @@ mod one_rule {
         assert_eq!(Rule::from_code("knr001"), None);
         assert_eq!(Rule::from_code("KNR002"), None);
         assert_eq!(Rule::from_code(""), None);
+    }
+
+    #[test]
+    fn from_name_and_matching_follow_the_single_entry() {
+        assert_eq!(Rule::from_name("alpha-rule"), Some(Rule::Alpha));
+        assert_eq!(Rule::from_name("beta-rule"), None);
+        assert_eq!(Rule::matching("KNR001"), vec![Rule::Alpha]);
+        assert_eq!(Rule::matching("ALL"), vec![Rule::Alpha]);
+        assert_eq!(Rule::matching("KNR002"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching(""), Vec::<Rule>::new());
     }
 
     #[test]
@@ -223,6 +347,23 @@ mod two_rules {
         assert_eq!(Rule::Beta.name(), "beta-rule");
         assert_eq!(Rule::Beta.summary(), "Beta summary.");
         assert_eq!(Rule::Alpha.name(), "alpha-rule");
+    }
+
+    #[test]
+    fn from_name_finds_each_rule_by_its_own_name() {
+        assert_eq!(Rule::from_name("alpha-rule"), Some(Rule::Alpha));
+        assert_eq!(Rule::from_name("beta-rule"), Some(Rule::Beta));
+        assert_eq!(Rule::from_name("gamma-rule"), None);
+        assert_eq!(Rule::from_name("KNR001"), None);
+    }
+
+    #[test]
+    fn matching_follows_the_entries_of_the_macro() {
+        assert_eq!(Rule::matching("KNR0"), vec![Rule::Alpha, Rule::Beta]);
+        assert_eq!(Rule::matching("KNR002"), vec![Rule::Beta]);
+        assert_eq!(Rule::matching("ALL"), vec![Rule::Alpha, Rule::Beta]);
+        assert_eq!(Rule::matching("KNR3"), Vec::<Rule>::new());
+        assert_eq!(Rule::matching(""), Vec::<Rule>::new());
     }
 
     #[test]

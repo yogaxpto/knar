@@ -493,6 +493,7 @@ name = "knar_workspace"
 version = "0.0.0"
 dependencies = [
  "ignore",
+ "knar_linter",
  "knar_python",
  "tempfile",
  "thiserror",
