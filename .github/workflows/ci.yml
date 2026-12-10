@@ -59,20 +59,16 @@ jobs:
 
   # KNR001's dict dispatch fix (the form for targets 3.8 and 3.9) must keep the behaviour of the
   # chain it rewrites, and the harness behind it must itself run on those interpreters. Only the
-  # dispatch tests run here; the match tests need 3.10. setup-python has no 3.8 build for
-  # ubuntu-24.04, so 3.8 runs on ubuntu-22.04. pytest 8 and hypothesis 6.113 are the last
-  # releases that install on 3.8.
+  # dispatch tests run here; the match tests need 3.10. Pinned to ubuntu-24.04: setup-python
+  # has no 3.8 or 3.9 build for ubuntu-26.04 (ubuntu-latest), and 24.04 has both. pytest 8 and
+  # hypothesis 6.113 are the last releases that install on 3.8.
   differential-dispatch:
     name: differential-dispatch (${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python: "3.8"
-            os: ubuntu-22.04
-          - python: "3.9"
-            os: ubuntu-latest
+        python: ["3.8", "3.9"]
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
