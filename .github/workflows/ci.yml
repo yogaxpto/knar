@@ -74,7 +74,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --locked -p knar
-      - uses: astral-sh/setup-uv@v10
+      # setup-uv publishes no floating major tag (`@v10` does not resolve): pin the release.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: uv python install ${{ matrix.python }}
       - run: >-
           uv run --no-project --python ${{ matrix.python }}
