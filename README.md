@@ -84,6 +84,10 @@ elif status == 404:
 
 Syntax errors are always reported.
 
+## Performance
+
+`uv run scripts/bench.py` times `knar check` with `hyperfine` on the corpora pinned in `tests/bench/corpus.toml`, against Ruff `0.17.6` on its closest rules (`SIM114`, `SIM116`, `PLR1714`) and against knar built from `--baseline-ref` (default `origin/main`), and writes a markdown table to `local/bench-<date>.md`. The manual `bench` workflow runs it on GitHub (see [the build guide, section 8](knar-build-guide.md#8-testing-strategy)). First numbers, on 2026-12-10, on a 16-core aarch64 Docker Desktop VM on an Apple silicon host (Debian 12; no CPU model in `/proc/cpuinfo`): CPython 3.14.11 `Lib/` (1876 files) in 120 ms ± 31 ms (Ruff 108 ms ± 22 ms), Django 6.1.4 (2922 files) in 92 ms ± 8 ms (Ruff 71 ms ± 16 ms).
+
 ## License
 
 MIT

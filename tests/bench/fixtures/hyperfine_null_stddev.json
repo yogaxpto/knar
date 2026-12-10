@@ -1,0 +1,28 @@
+{
+  "results": [
+    {
+      "command": "knar (working tree)",
+      "mean": 0.1311,
+      "stddev": null,
+      "median": 0.1311,
+      "user": 0.6203,
+      "system": 0.0449,
+      "min": 0.1311,
+      "max": 0.1311,
+      "times": [0.1311],
+      "exit_codes": [1]
+    },
+    {
+      "command": "ruff 0.17.6 (SIM114, SIM116, PLR1714)",
+      "mean": 0.0652,
+      "stddev": null,
+      "median": 0.0652,
+      "user": 0.3101,
+      "system": 0.0218,
+      "min": 0.0652,
+      "max": 0.0652,
+      "times": [0.0652],
+      "exit_codes": [1]
+    }
+  ]
+}

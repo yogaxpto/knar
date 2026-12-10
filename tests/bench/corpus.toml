@@ -1,0 +1,27 @@
+# The real-world corpora `scripts/bench.py` times knar, Ruff and a baseline knar build over.
+#
+# Each project is pinned to one full commit SHA; the script fetches that commit only
+# (`git fetch --depth 1`) into a cache outside the repository (`$KNAR_BENCH_CACHE`, by default
+# `~/.cache/knar-bench/<commit>`) and never vendors its source.
+#
+# To move to a newer release: edit `tag` and `commit` (the peeled commit of the tag, `git ls-remote
+# <url> 'refs/tags/<tag>^{}'`) and check `target_version`. The Django pin must stay the one of
+# `tests/e2e/corpus.toml` (a test compares them). A bump changes every timing, so commit it on its
+# own and rerun the benchmark.
+
+[[project]]
+name = "cpython"
+url = "https://github.com/python/cpython"
+tag = "v3.14.11"
+commit = "28de0e370c679378fe11ef1de8aecc6df1329e99"
+# The tree to lint, relative to the checkout: the standard library, not the C sources and tools.
+subdir = "Lib"
+# Passed as `--target-version` to knar.
+target_version = "py314"
+
+[[project]]
+name = "django"
+url = "https://github.com/django/django"
+tag = "6.1.4"
+commit = "839abf0081a919cce3b73c11830df1a3482f2443"
+target_version = "py312"
