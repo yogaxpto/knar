@@ -370,6 +370,9 @@ Only real comments count, never text inside a string. Syntax errors are never su
    - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
+   - The timings are scripted: `uv run scripts/bench.py` fetches the corpora pinned in `tests/bench/corpus.toml` (CPython `Lib/`, and Django at the same commit as `tests/e2e/corpus.toml`) into `$KNAR_BENCH_CACHE` (default `~/.cache/knar-bench`) and times, with `hyperfine` (2 warm-ups, at least 10 runs), `knar check --output-format json` from the release build against two baselines: Ruff `0.17.6` with the closest rules (`--select SIM114,SIM116,PLR1714 --no-cache`) as the speed reference, and knar built from `--baseline-ref` (default `origin/main`; the previous release tag once one exists) in a `git worktree` as the regression guard.
+   - It writes one markdown table per corpus (tool, files, findings, mean ± σ, ratio to the knar baseline, with the baseline ref and its short hash in the header) to `local/bench-<date>.md`, or to `--out`. `--max-ratio <x>` exits 1 when knar's mean is more than `x` times the baseline's on any corpus.
+   - `.github/workflows/bench.yml` runs it by hand only (`workflow_dispatch`, inputs `baseline-ref` and `max-ratio`) and uploads the table as an artifact.
 6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.
    - It lives in `tests/e2e/` (`test_rules_on_django.py`) and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary). In CI it is split in two. The knar checks (everything except Django's suite, `-k 'not django_suite'`) run on every PR and push to `main` (`ci.yml`, job `e2e`). Django's full suite before and after the fix (`-k django_suite`, `e2e-django-suite.yml`) runs on every push to `main`, and on a PR only when it changes a crate's source, the dependency pins, the corpus or the e2e tests.
    - It checks that `knar check` neither crashes nor reports a syntax error CPython accepts, that the findings match the snapshot in `tests/e2e/snapshots/`, that `--diff` equals `--fix`, that every fixed file compiles on the corpus's minimum Python and on 3.14, that only files with a fixable finding change, that a second `--fix` is a no-op, and that Django's full test suite gives the same result before and after the fix.
@@ -443,7 +446,7 @@ manifest-path = "crates/knar/Cargo.toml"
 **M3: Config and polish (v0.2)**
 - [x] `pyproject.toml` config, `select`/`ignore`, per-file ignores, `# noqa`.
 - [x] `knar rule <CODE>` docs, `github` output format.
-- [ ] Ecosystem benchmark versus a baseline (e.g. time to lint CPython `Lib/`).
+- [x] Ecosystem benchmark versus a baseline (e.g. time to lint CPython `Lib/`).
 
 **M4: Structural patterns (v0.3+)**
 - [ ] KNR004 sequence patterns, KNR005 mapping patterns (unsafe fixes).

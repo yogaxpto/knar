@@ -1,0 +1,70 @@
+name: bench
+
+# Ecosystem benchmark: scripts/bench.py times `knar check` (this checkout) against Ruff and against
+# a knar built from a baseline ref, on the corpora pinned in tests/bench/corpus.toml, and writes a
+# markdown table. Shared runners are noisy, so this is a manual run to compare ratios, never a
+# check: it only runs from the Actions tab (workflow_dispatch) and never on pushes or pull
+# requests. The table goes to the job summary and to an artifact, also when --max-ratio fails the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline-ref:
+        description: The knar ref (branch, tag or commit) the working tree is compared with
+        type: string
+        default: origin/main
+      max-ratio:
+        description: >-
+          Optional. Fail when knar's mean is more than this many times the baseline's on any
+          corpus (for example 1.10). Empty means no guard.
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Corpus checkouts, the baseline build and the Ruff install; keyed on the corpus pins below.
+  KNAR_BENCH_CACHE: /home/runner/.cache/knar-bench
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # Full history, so the baseline ref and origin/main resolve.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: Swatinem/rust-cache@v2
+      # setup-uv publishes no floating major tag (`@v10` does not resolve): pin the release.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: sudo apt-get update && sudo apt-get install -y hyperfine
+      - uses: actions/cache@v6
+        with:
+          path: ${{ env.KNAR_BENCH_CACHE }}
+          key: knar-bench-${{ hashFiles('tests/bench/corpus.toml') }}
+      - run: cargo build --release --locked -p knar
+      - name: Run the benchmark
+        run: |
+          args=(--baseline-ref "$BASELINE_REF" --knar-bin target/release/knar --out bench.md)
+          if [ -n "$MAX_RATIO" ]; then
+            args+=(--max-ratio "$MAX_RATIO")
+          fi
+          uv run scripts/bench.py "${args[@]}"
+        env:
+          BASELINE_REF: ${{ inputs.baseline-ref }}
+          MAX_RATIO: ${{ inputs.max-ratio }}
+      - name: Add the table to the job summary
+        if: always()
+        run: |
+          if [ -f bench.md ]; then
+            cat bench.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: bench-${{ github.run_id }}
+          path: bench.md
+          if-no-files-found: warn
