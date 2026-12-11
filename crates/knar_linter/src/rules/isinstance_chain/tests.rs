@@ -199,13 +199,19 @@ fn assert_not_reported(source: &str) {
 }
 
 /// `condition` in the first, a middle and the last arm of a three-arm chain, the other arms
-/// being plain `isinstance` checks on `x`: no KNR002 diagnostic in any of them.
-fn assert_not_reported_in_any_arm(condition: &str) {
+/// being plain `isinstance` checks on `x`. The condition is not a supported `isinstance` arm, so
+/// it ends the prefix: in the first and the middle arm the prefix is too short and the chain is
+/// not reported, in the last arm the prefix of two arms and the `case _:` make three, so the
+/// chain is rewritten in part with the condition in the rest.
+fn assert_ends_the_prefix_in_any_arm(condition: &str) {
     let first = "isinstance(x, int)";
     let second = "isinstance(x, str)";
     assert_not_reported(&chain(&[condition, first, second]));
     assert_not_reported(&chain(&[first, condition, second]));
-    assert_not_reported(&chain(&[first, second, condition]));
+    let expected = format!(
+        "match x:\n    case int():\n        pass\n    case str():\n        pass\n    case _:\n        if {condition}:\n            pass\n"
+    );
+    assert_safe_rewrite(&chain(&[first, second, condition]), &expected);
 }
 
 // Diagnostics: message, range, how often
@@ -425,27 +431,27 @@ fn fewer_than_three_arms_are_not_reported() {
 }
 
 #[test]
-fn isinstance_with_keyword_arguments_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, classinfo=float)");
-    assert_not_reported_in_any_arm("isinstance(obj=x, classinfo=float)");
+fn isinstance_with_keyword_arguments_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, classinfo=float)");
+    assert_ends_the_prefix_in_any_arm("isinstance(obj=x, classinfo=float)");
 }
 
 #[test]
-fn isinstance_with_starred_arguments_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(*args)");
-    assert_not_reported_in_any_arm("isinstance(x, *classes)");
-    assert_not_reported_in_any_arm("isinstance(*args, float)");
+fn isinstance_with_starred_arguments_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(*args)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, *classes)");
+    assert_ends_the_prefix_in_any_arm("isinstance(*args, float)");
 }
 
 #[test]
-fn isinstance_with_a_number_of_arguments_other_than_two_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance()");
-    assert_not_reported_in_any_arm("isinstance(x)");
-    assert_not_reported_in_any_arm("isinstance(x, float, bytes)");
+fn isinstance_with_a_number_of_arguments_other_than_two_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance()");
+    assert_ends_the_prefix_in_any_arm("isinstance(x)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float, bytes)");
 }
 
 #[test]
-fn subjects_that_differ_between_arms_are_not_reported() {
+fn subjects_that_differ_before_the_last_arm_are_not_reported() {
     assert_not_reported(&chain(&[
         "isinstance(x, int)",
         "isinstance(y, str)",
@@ -456,11 +462,17 @@ fn subjects_that_differ_between_arms_are_not_reported() {
         "isinstance(x, str)",
         "isinstance(x, float)",
     ]));
-    assert_not_reported(&chain(&[
+}
+
+#[test]
+fn a_subject_that_differs_in_the_last_arm_ends_the_prefix() {
+    let source = chain(&[
         "isinstance(x, int)",
         "isinstance(x, str)",
         "isinstance(y, float)",
-    ]));
+    ]);
+    let expected = "match x:\n    case int():\n        pass\n    case str():\n        pass\n    case _:\n        if isinstance(y, float):\n            pass\n";
+    assert_safe_rewrite(&source, expected);
 }
 
 #[test]
@@ -478,17 +490,23 @@ fn an_attribute_and_its_root_are_different_subjects() {
 }
 
 #[test]
-fn subjects_that_differ_inside_an_or_are_not_reported() {
+fn subjects_that_differ_inside_an_or_of_the_first_arm_are_not_reported() {
     assert_not_reported(&chain(&[
         "isinstance(x, int) or isinstance(y, int)",
         "isinstance(x, str)",
         "isinstance(x, float)",
     ]));
-    assert_not_reported(&chain(&[
+}
+
+#[test]
+fn subjects_that_differ_inside_an_or_of_the_last_arm_end_the_prefix() {
+    let source = chain(&[
         "isinstance(x, int)",
         "isinstance(x, str)",
         "isinstance(x, float) or isinstance(y, float)",
-    ]));
+    ]);
+    let expected = "match x:\n    case int():\n        pass\n    case str():\n        pass\n    case _:\n        if isinstance(x, float) or isinstance(y, float):\n            pass\n";
+    assert_safe_rewrite(&source, expected);
 }
 
 #[test]
@@ -511,76 +529,76 @@ fn a_subject_that_is_not_a_name_or_an_attribute_chain_is_not_reported() {
 }
 
 #[test]
-fn a_second_argument_that_is_a_call_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, type(None))");
-    assert_not_reported_in_any_arm("isinstance(x, get_class())");
+fn a_second_argument_that_is_a_call_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, type(None))");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, get_class())");
 }
 
 #[test]
-fn a_second_argument_that_is_a_subscript_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, TYPES[0])");
+fn a_second_argument_that_is_a_subscript_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, TYPES[0])");
 }
 
 #[test]
-fn a_starred_item_in_the_tuple_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, (float, *TYPES))");
-    assert_not_reported_in_any_arm("isinstance(x, (*TYPES,))");
+fn a_starred_item_in_the_tuple_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (float, *TYPES))");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (*TYPES,))");
 }
 
 #[test]
-fn a_call_or_subscript_item_in_the_tuple_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, (float, type(None)))");
-    assert_not_reported_in_any_arm("isinstance(x, (float, TYPES[0]))");
+fn a_call_or_subscript_item_in_the_tuple_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (float, type(None)))");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (float, TYPES[0]))");
 }
 
 #[test]
-fn a_nested_tuple_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, (float, (list, dict)))");
-    assert_not_reported_in_any_arm("isinstance(x, ((list, dict),))");
+fn a_nested_tuple_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (float, (list, dict)))");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, ((list, dict),))");
 }
 
 #[test]
-fn an_empty_tuple_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, ())");
+fn an_empty_tuple_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, ())");
 }
 
 #[test]
-fn a_union_as_the_second_argument_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, float | bytes)");
-    assert_not_reported_in_any_arm("isinstance(x, numbers.Number | bytes)");
-    assert_not_reported_in_any_arm("isinstance(x, (float | bytes))");
-    assert_not_reported_in_any_arm("isinstance(x, (list, float | bytes))");
+fn a_union_as_the_second_argument_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float | bytes)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, numbers.Number | bytes)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (float | bytes))");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, (list, float | bytes))");
 }
 
 #[test]
-fn not_isinstance_is_not_reported() {
-    assert_not_reported_in_any_arm("not isinstance(x, float)");
-    assert_not_reported_in_any_arm("isinstance(x, int) or not isinstance(x, float)");
+fn not_isinstance_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("not isinstance(x, float)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, int) or not isinstance(x, float)");
 }
 
 #[test]
-fn isinstance_and_another_condition_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, float) and x");
-    assert_not_reported_in_any_arm("x and isinstance(x, float)");
-    assert_not_reported_in_any_arm("isinstance(x, float) and isinstance(x, int)");
+fn isinstance_and_another_condition_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float) and x");
+    assert_ends_the_prefix_in_any_arm("x and isinstance(x, float)");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float) and isinstance(x, int)");
 }
 
 #[test]
-fn an_or_with_an_operand_that_is_not_isinstance_is_not_reported() {
-    assert_not_reported_in_any_arm("isinstance(x, float) or x");
-    assert_not_reported_in_any_arm("isinstance(x, float) or get()");
+fn an_or_with_an_operand_that_is_not_isinstance_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float) or x");
+    assert_ends_the_prefix_in_any_arm("isinstance(x, float) or get()");
 }
 
 #[test]
-fn an_arm_that_is_not_a_call_is_not_reported() {
-    assert_not_reported_in_any_arm("x");
-    assert_not_reported_in_any_arm("isinstance");
-    assert_not_reported_in_any_arm("check(x, float)");
+fn an_arm_that_is_not_a_call_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("x");
+    assert_ends_the_prefix_in_any_arm("isinstance");
+    assert_ends_the_prefix_in_any_arm("check(x, float)");
 }
 
 #[test]
-fn builtins_isinstance_is_not_reported() {
-    assert_not_reported_in_any_arm("builtins.isinstance(x, float)");
+fn builtins_isinstance_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("builtins.isinstance(x, float)");
     assert_not_reported(&chain(&[
         "builtins.isinstance(x, int)",
         "builtins.isinstance(x, str)",
@@ -589,8 +607,8 @@ fn builtins_isinstance_is_not_reported() {
 }
 
 #[test]
-fn a_method_called_isinstance_is_not_reported() {
-    assert_not_reported_in_any_arm("self.isinstance(x, float)");
+fn a_method_called_isinstance_ends_the_prefix() {
+    assert_ends_the_prefix_in_any_arm("self.isinstance(x, float)");
 }
 
 #[test]
@@ -639,15 +657,34 @@ fn isinstance_arms_mixed_with_equality_arms_are_reported_by_neither_rule() {
         "isinstance(x, int)",
         "isinstance(x, str)",
     ]));
-    assert_reported_by_neither_rule(&chain(&["x == \"a\"", "x == \"b\"", "isinstance(x, int)"]));
+}
+
+#[test]
+fn equality_arms_then_an_isinstance_arm_are_a_knr001_partial_chain_and_not_a_knr002_one() {
+    let source = chain(&["x == \"a\"", "x == \"b\"", "isinstance(x, int)"]);
+    let diagnostics = lint(&source);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?} for:\n{source}");
+    assert_eq!(
+        diagnostics[0].kind,
+        DiagnosticKind::Rule(Rule::IfChainToMatch.code())
+    );
+    assert!(rule_diagnostics(&source).is_empty());
+}
+
+#[test]
+fn an_is_none_arm_after_two_isinstance_arms_is_reported_by_this_rule_alone() {
+    let source = chain(&["isinstance(x, int)", "isinstance(x, str)", "x is None"]);
+    let diagnostics = lint(&source);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert!(is_knr002(&diagnostics[0]), "got {diagnostics:?}");
 }
 
 #[test]
 fn isinstance_arms_mixed_with_an_is_none_arm_are_reported_by_neither_rule() {
     assert_reported_by_neither_rule(&chain(&[
         "isinstance(x, int)",
-        "isinstance(x, str)",
         "x is None",
+        "isinstance(x, str)",
     ]));
     assert_reported_by_neither_rule(&chain(&[
         "x is None",
@@ -3430,4 +3467,1659 @@ fn a_two_arm_chain_is_left_alone_by_the_fix_with_the_default_minimum() {
         assert_eq!(result.fixed, 0);
         assert_eq!(result.source, source);
     }
+}
+
+// Partial chains: the first arms are `isinstance` arms, a later arm is not. The first k arms
+// become `case C():` arms and the rest of the chain goes under `case _:`, when k >= 1 and
+// k + 1 >= min-branches.
+
+/// Two builtin `isinstance` arms, then a comparison arm with its own `else`.
+const PARTIAL: &str = "\
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+else:
+    d()
+";
+
+const PARTIAL_MATCH: &str = "\
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+        else:
+            d()
+";
+
+/// Two builtin `isinstance` arms, a comparison arm, then a check of `float` in the rest.
+const PARTIAL_CLASSES: &str = "\
+if isinstance(x, int):
+    pass
+elif isinstance(x, str):
+    pass
+elif x is None:
+    pass
+elif isinstance(x, float):
+    pass
+";
+
+const PARTIAL_CLASSES_MATCH: &str = "\
+match x:
+    case int():
+        pass
+    case str():
+        pass
+    case _:
+        if x is None:
+            pass
+        elif isinstance(x, float):
+            pass
+";
+
+/// The same chain with a dotted class in the prefix.
+const PARTIAL_UNSAFE: &str = "\
+if isinstance(x, numbers.Number):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+";
+
+const PARTIAL_UNSAFE_MATCH: &str = "\
+match x:
+    case numbers.Number():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+";
+
+// Diagnostics: message, range, how often
+
+#[test]
+fn a_partial_chain_is_a_knr002_diagnostic_of_the_registered_rule_with_the_same_message() {
+    let rule = Rule::from_code(CODE).expect("KNR002 is registered");
+    let diagnostics = lint(PARTIAL);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert_eq!(diagnostics[0].kind, DiagnosticKind::Rule(rule.code()));
+    assert_eq!(
+        diagnostics[0].message,
+        "Convert `isinstance` chain on `x` to `match`"
+    );
+}
+
+#[test]
+fn the_message_of_a_partial_chain_names_an_attribute_subject() {
+    let source = text(
+        r#"
+if isinstance(self.kind, int):
+    pass
+elif isinstance(self.kind, str):
+    pass
+elif self.kind is None:
+    pass
+"#,
+    );
+    let diagnostics = rule_diagnostics(&source);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("one diagnostic is expected, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, message("self.kind"));
+}
+
+#[test]
+fn the_range_of_a_partial_chain_is_the_first_header_from_the_if_keyword_through_the_colon() {
+    let source = text(
+        r#"
+def f(value):
+    if isinstance(value, int):
+        return 1
+    elif isinstance(value, str):
+        return 2
+    elif value is None:
+        return 3
+    else:
+        return 4
+"#,
+    );
+    let diagnostics = rule_diagnostics(&source);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("one diagnostic is expected, got {diagnostics:?}");
+    };
+    let map = SourceMap::new(&source);
+    let start = map.location(diagnostic.range.start());
+    let end = map.location(diagnostic.range.end());
+    assert_eq!((start.row, start.column), (2, 5));
+    assert_eq!((end.row, end.column), (2, 31));
+}
+
+#[test]
+fn a_partial_chain_with_a_long_rest_is_reported_once() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+elif isinstance(x, float):
+    d()
+elif isinstance(x, bytes):
+    e()
+elif x:
+    f()
+else:
+    g()
+"#,
+    );
+    let diagnostics = rule_diagnostics(&source);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert_eq!(usize::from(diagnostics[0].range.start()), 0);
+}
+
+#[test]
+fn a_partial_chain_nested_in_a_prefix_arm_and_the_outer_chain_are_both_reported() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    if isinstance(y, int):
+        pass
+    elif isinstance(y, str):
+        pass
+    elif y is None:
+        pass
+elif isinstance(x, str):
+    pass
+elif x is None:
+    pass
+"#,
+    );
+    let diagnostics = rule_diagnostics(&source);
+    assert_eq!(diagnostics.len(), 2, "got {diagnostics:?}");
+    assert_eq!(diagnostics[0].message, message("x"));
+    assert_eq!(diagnostics[1].message, message("y"));
+}
+
+// The arms that end the prefix: anything that is not a supported `isinstance` arm
+
+#[test]
+fn every_arm_that_is_not_a_supported_isinstance_arm_ends_the_prefix() {
+    for condition in [
+        "not isinstance(x, float)",
+        "isinstance(x, float) and x",
+        "x and isinstance(x, float)",
+        "isinstance(x, float) or x",
+        "isinstance(x, float) or not isinstance(x, bytes)",
+        "isinstance(x, classinfo=float)",
+        "isinstance(x)",
+        "isinstance(x, float, bytes)",
+        "isinstance(*args)",
+        "isinstance(x, bytes | str)",
+        "isinstance(x, type(None))",
+        "isinstance(x, (float, (list, dict)))",
+        "isinstance(x, ())",
+        "builtins.isinstance(x, float)",
+        "isinstance(y, float)",
+        "isinstance(x.kind, float)",
+        "x is None",
+        "x == \"a\"",
+        "x in (\"a\", \"b\")",
+        "x",
+    ] {
+        let source = format!(
+            "if isinstance(x, int):\n    a()\nelif isinstance(x, (str, bytes)):\n    b()\nelif isinstance(x, float) or isinstance(x, complex):\n    c()\nelif {condition}:\n    d()\nelif isinstance(x, list):\n    e()\nelse:\n    f()\n"
+        );
+        let expected = format!(
+            "match x:\n    case int():\n        a()\n    case str() | bytes():\n        b()\n    case float() | complex():\n        c()\n    case _:\n        if {condition}:\n            d()\n        elif isinstance(x, list):\n            e()\n        else:\n            f()\n"
+        );
+        assert_safe_rewrite(&source, &expected);
+    }
+}
+
+#[test]
+fn the_prefix_ends_at_the_first_arm_that_is_not_supported_even_when_later_arms_are() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+elif isinstance(x, float):
+    d()
+elif isinstance(x, bytes):
+    e()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+        elif isinstance(x, float):
+            d()
+        elif isinstance(x, bytes):
+            e()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_comparison_arm_after_two_isinstance_arms_is_reported_by_this_rule_alone() {
+    for condition in ["x is None", "x == \"a\""] {
+        let source = chain(&["isinstance(x, int)", "isinstance(x, str)", condition]);
+        let diagnostics = lint(&source);
+        assert_eq!(diagnostics.len(), 1, "got {diagnostics:?} for:\n{source}");
+        assert!(is_knr002(&diagnostics[0]), "got {diagnostics:?}");
+    }
+}
+
+// Fallback: no qualifying prefix, today's behaviour
+
+#[test]
+fn a_prefix_of_one_arm_is_not_reported_by_default() {
+    assert_not_reported(&chain(&["isinstance(x, int)", "x is None"]));
+    assert_not_reported(&chain(&[
+        "isinstance(x, int)",
+        "x is None",
+        "isinstance(x, str)",
+    ]));
+    assert_not_reported(&chain(&[
+        "isinstance(x, int)",
+        "x is None",
+        "isinstance(x, str)",
+        "isinstance(x, float)",
+    ]));
+    assert_not_reported(&format!(
+        "{}else:\n    pass\n",
+        chain(&["isinstance(x, int)", "x is None"])
+    ));
+}
+
+#[test]
+fn a_chain_that_starts_with_an_arm_that_is_not_supported_is_not_reported() {
+    assert_not_reported(&chain(&[
+        "x is None",
+        "isinstance(x, int)",
+        "isinstance(x, str)",
+        "isinstance(x, float)",
+    ]));
+    assert_not_reported(&chain(&[
+        "not isinstance(x, int)",
+        "isinstance(x, str)",
+        "isinstance(x, float)",
+    ]));
+    assert_not_reported(&chain(&[
+        "isinstance(x, int) and x",
+        "isinstance(x, str)",
+        "isinstance(x, float)",
+    ]));
+}
+
+#[test]
+fn a_partial_chain_is_not_reported_below_3_10_nor_fixed() {
+    let settings = LinterSettings {
+        target_version: PythonVersion::PY39,
+        ..LinterSettings::default()
+    };
+    assert_eq!(lint(PARTIAL).len(), 1, "the default target reports it");
+    let diagnostics = lint_source(Path::new("a.py"), PARTIAL, &settings);
+    assert!(diagnostics.is_empty(), "got {diagnostics:?}");
+    let result = fix_source(Path::new("a.py"), PARTIAL, &settings, true);
+    assert_eq!(result.fixed, 0);
+    assert_eq!(result.source, PARTIAL);
+}
+
+#[test]
+fn a_partial_chain_is_reported_from_3_10() {
+    for version in [PythonVersion::PY310, PythonVersion::PY312] {
+        let settings = LinterSettings {
+            target_version: version,
+            ..LinterSettings::default()
+        };
+        let diagnostics = lint_source(Path::new("a.py"), PARTIAL, &settings);
+        assert_eq!(diagnostics.len(), 1, "{version:?}");
+    }
+}
+
+// The minimum of branches counts the prefix and the `case _:`
+
+#[test]
+fn with_min_branches_two_a_prefix_of_one_arm_is_enough() {
+    let settings = knr002_with_min_branches(2);
+    let source = "if isinstance(x, int):\n    a()\nelif x is None:\n    b()\n";
+    let diagnostics = lint_with(source, &settings);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert_eq!(diagnostics[0].message, message("x"));
+    assert_eq!(usize::from(diagnostics[0].range.start()), 0);
+    let result = fix_with_settings(source, &settings);
+    assert_eq!(result.fixed, 1);
+    assert_eq!(result.introduced_syntax_error, None);
+    assert_eq!(
+        result.source,
+        "match x:\n    case int():\n        a()\n    case _:\n        if x is None:\n            b()\n"
+    );
+    assert_parses(&result.source);
+    let again = fix_with_settings(&result.source, &settings);
+    assert_eq!(again.fixed, 0);
+    assert_eq!(again.source, result.source);
+}
+
+#[test]
+fn with_min_branches_two_a_prefix_of_one_arm_and_a_longer_rest_is_reported() {
+    let settings = knr002_with_min_branches(2);
+    let source = "if isinstance(x, int):\n    a()\nelif x is None:\n    b()\nelif x:\n    c()\nelse:\n    d()\n";
+    let result = fix_with_settings(source, &settings);
+    assert_eq!(result.fixed, 1);
+    assert_eq!(
+        result.source,
+        "match x:\n    case int():\n        a()\n    case _:\n        if x is None:\n            b()\n        elif x:\n            c()\n        else:\n            d()\n"
+    );
+}
+
+#[test]
+fn with_min_branches_two_a_chain_without_a_prefix_is_not_reported() {
+    let settings = knr002_with_min_branches(2);
+    let source = "if x is None:\n    a()\nelif isinstance(x, int):\n    b()\n";
+    assert!(lint_with(source, &settings).is_empty());
+    let source = "if not isinstance(x, int):\n    a()\nelif isinstance(x, str):\n    b()\n";
+    assert!(lint_with(source, &settings).is_empty());
+}
+
+#[test]
+fn with_min_branches_four_a_prefix_of_two_arms_is_not_enough() {
+    let settings = knr002_with_min_branches(4);
+    for conditions in [
+        &["isinstance(x, int)", "isinstance(x, str)", "x is None"][..],
+        &[
+            "isinstance(x, int)",
+            "isinstance(x, str)",
+            "x is None",
+            "isinstance(x, float)",
+        ][..],
+        &[
+            "isinstance(x, int)",
+            "isinstance(x, str)",
+            "x is None",
+            "isinstance(x, float)",
+            "isinstance(x, bytes)",
+        ][..],
+    ] {
+        let source = chain(conditions);
+        assert!(
+            lint_with(&source, &settings).is_empty(),
+            "not reported for:\n{source}"
+        );
+    }
+    let with_else = format!(
+        "{}else:\n    pass\n",
+        chain(&["isinstance(x, int)", "isinstance(x, str)", "x is None"])
+    );
+    assert!(lint_with(&with_else, &settings).is_empty());
+}
+
+#[test]
+fn with_min_branches_four_a_prefix_of_three_arms_is_enough() {
+    let settings = knr002_with_min_branches(4);
+    let source = chain(&[
+        "isinstance(x, int)",
+        "isinstance(x, str)",
+        "isinstance(x, float)",
+        "x is None",
+    ]);
+    let diagnostics = lint_with(&source, &settings);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert_eq!(usize::from(diagnostics[0].range.start()), 0);
+    let result = fix_with_settings(&source, &settings);
+    assert_eq!(result.fixed, 1);
+    assert_eq!(
+        result.source,
+        "match x:\n    case int():\n        pass\n    case str():\n        pass\n    case float():\n        pass\n    case _:\n        if x is None:\n            pass\n"
+    );
+}
+
+#[test]
+fn with_min_branches_four_a_prefix_of_three_arms_and_a_longer_rest_is_reported() {
+    let settings = knr002_with_min_branches(4);
+    let source = "if isinstance(x, int):\n    a()\nelif isinstance(x, str):\n    b()\nelif isinstance(x, float):\n    c()\nelif x is None:\n    d()\nelse:\n    e()\n";
+    assert_eq!(lint_with(source, &settings).len(), 1);
+}
+
+#[test]
+fn the_equality_rule_option_does_not_change_whether_a_partial_chain_is_reported() {
+    let two = "if isinstance(x, int):\n    a()\nelif x is None:\n    b()\n";
+    assert!(lint_with(two, &knr001_with_min_branches(2)).is_empty());
+    assert_eq!(lint_with(PARTIAL, &knr001_with_min_branches(4)).len(), 1);
+}
+
+// The fix (check 2): the exact text
+
+#[test]
+fn the_prefix_becomes_class_patterns_and_the_rest_goes_under_a_wildcard() {
+    assert_safe_rewrite(PARTIAL, PARTIAL_MATCH);
+}
+
+#[test]
+fn a_rest_without_an_else_is_one_if() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn only_the_first_elif_of_the_rest_becomes_an_if() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+elif x:
+    d()
+elif isinstance(x, float):
+    e()
+else:
+    f()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+        elif x:
+            d()
+        elif isinstance(x, float):
+            e()
+        else:
+            f()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn tuples_and_ors_in_the_prefix_become_alternatives() {
+    let source = text(
+        r#"
+if isinstance(x, (int, float)):
+    a()
+elif isinstance(x, str) or isinstance(x, (bytes, bytearray)):
+    b()
+elif x is None:
+    c()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int() | float():
+        a()
+    case str() | bytes() | bytearray():
+        b()
+    case _:
+        if x is None:
+            c()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn an_attribute_subject_is_the_subject_of_a_partial_match() {
+    let source = text(
+        r#"
+if isinstance((obj).kind, int):
+    a()
+elif isinstance(obj.kind, str):
+    b()
+elif obj.kind is None:
+    c()
+"#,
+    );
+    let expected = text(
+        r#"
+match obj.kind:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if obj.kind is None:
+            c()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn the_rest_is_indented_two_levels_deeper_than_the_if_in_a_function() {
+    let source = text(
+        r#"
+def describe(value):
+    before = 1
+    if isinstance(value, int):
+        return "int"
+    elif isinstance(value, (str, bytes)):
+        total = 0
+        for index in range(3):
+            total += index
+        return total
+    elif value is None:
+        for item in range(2):
+            print(item)
+        return "none"
+    else:
+        return "other"
+    after = 2
+"#,
+    );
+    let expected = text(
+        r#"
+def describe(value):
+    before = 1
+    match value:
+        case int():
+            return "int"
+        case str() | bytes():
+            total = 0
+            for index in range(3):
+                total += index
+            return total
+        case _:
+            if value is None:
+                for item in range(2):
+                    print(item)
+                return "none"
+            else:
+                return "other"
+    after = 2
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn the_rest_of_a_chain_in_a_method_is_indented_by_its_own_depth() {
+    let source = text(
+        r#"
+class Describer:
+    def describe(self, value):
+        if isinstance(value, int):
+            return "int"
+        elif isinstance(value, str):
+            return "str"
+        elif value is None:
+            return "none"
+        else:
+            return "other"
+"#,
+    );
+    let expected = text(
+        r#"
+class Describer:
+    def describe(self, value):
+        match value:
+            case int():
+                return "int"
+            case str():
+                return "str"
+            case _:
+                if value is None:
+                    return "none"
+                else:
+                    return "other"
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn the_rest_of_a_chain_indented_by_tabs_keeps_its_tabs() {
+    let source = tabs(
+        r#"
+def f(x):
+»if isinstance(x, int):
+»»return 1
+»elif isinstance(x, str):
+»»return 2
+»elif x is None:
+»»return 3
+»else:
+»»return 4
+"#,
+    );
+    let expected = tabs(
+        r#"
+def f(x):
+»match x:
+»»case int():
+»»»return 1
+»»case str():
+»»»return 2
+»»case _:
+»»»if x is None:
+»»»»return 3
+»»»else:
+»»»»return 4
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn the_rest_of_a_chain_indented_by_a_tab_with_bodies_by_a_tab_and_spaces_keeps_the_tab_first() {
+    let source = tabs(
+        r#"
+def f(x):
+»if isinstance(x, int):
+»    return 1
+»elif isinstance(x, str):
+»    return 2
+»elif x is None:
+»    return 3
+»else:
+»    return 4
+"#,
+    );
+    let expected = tabs(
+        r#"
+def f(x):
+»match x:
+»    case int():
+»        return 1
+»    case str():
+»        return 2
+»    case _:
+»        if x is None:
+»            return 3
+»        else:
+»            return 4
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_crlf_partial_chain_gets_crlf_line_endings_only() {
+    let source = PARTIAL.replace('\n', "\r\n");
+    let expected = PARTIAL_MATCH.replace('\n', "\r\n");
+    let diagnostics = rule_diagnostics(&source);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("one diagnostic is expected, got {diagnostics:?}");
+    };
+    let content = &diagnostic.fix.as_ref().expect("a fix is expected").edits()[0].content;
+    assert_eq!(
+        content.matches('\n').count(),
+        content.matches("\r\n").count(),
+        "a bare line feed in {content:?}"
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn the_fix_of_a_partial_chain_is_one_edit_over_the_whole_if_statement() {
+    let source = format!("{PARTIAL}y = 1\n");
+    let diagnostics = rule_diagnostics(&source);
+    let fix = diagnostics[0].fix.as_ref().expect("a fix is expected");
+    assert_eq!(fix.applicability(), Applicability::Safe);
+    assert_eq!(fix.message(), Some(FIX_MESSAGE));
+    let [edit] = fix.edits() else {
+        panic!("one edit is expected, got {:?}", fix.edits());
+    };
+    let statement_end = source.len() - "y = 1\n".len() - 1;
+    assert_eq!(offsets(edit), (0, statement_end));
+    assert_eq!(edit.content, PARTIAL_MATCH.trim_end());
+}
+
+#[test]
+fn comments_of_the_prefix_and_of_the_rest_are_kept() {
+    let source = text(
+        r#"
+def f(x):
+    if isinstance(x, int):  # int
+        # an int
+        return 1
+    # between the arms
+    elif isinstance(x, str):
+        return 2  # a str
+    elif x is None:  # why
+        # a none
+        return 3  # after its last statement
+    else:  # anything else
+        return 4
+"#,
+    );
+    let diagnostics = rule_diagnostics(&source);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("one diagnostic is expected, got {diagnostics:?}");
+    };
+    let fix = diagnostic.fix.as_ref().expect("a fix is expected");
+    assert_eq!(fix.applicability(), Applicability::Safe);
+    let result = apply_fix(&source, diagnostic);
+    assert_parses(&result);
+    for kept in [
+        "case int():  # int\n",
+        "# an int\n",
+        "# between the arms\n",
+        "return 2  # a str\n",
+        "if x is None:  # why\n",
+        "# a none\n",
+        "return 3  # after its last statement\n",
+        "else:  # anything else\n",
+    ] {
+        assert!(result.contains(kept), "{kept:?} is lost in:\n{result}");
+    }
+    assert!(!result.contains("elif"), "no elif is left in:\n{result}");
+}
+
+#[test]
+fn a_comment_after_the_colon_of_a_header_of_the_rest_is_kept_in_place() {
+    let source = text(
+        r#"
+def f(value):
+    if isinstance(value, int):
+        return 1
+    elif isinstance(value, str):
+        return 2
+    elif value is None:  # why
+        return 3
+    else:  # anything else
+        return 4
+"#,
+    );
+    let expected = text(
+        r#"
+def f(value):
+    match value:
+        case int():
+            return 1
+        case str():
+            return 2
+        case _:
+            if value is None:  # why
+                return 3
+            else:  # anything else
+                return 4
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_comment_between_the_keyword_and_the_colon_of_a_header_of_the_rest_is_kept() {
+    let source = text(
+        r#"
+def f(x):
+    if isinstance(x, int):
+        return 1
+    elif isinstance(x, str):
+        return 2
+    elif (  # why none
+        x is None
+    ):
+        return 3
+    else:
+        return 4
+"#,
+    );
+    let expected = text(
+        r#"
+def f(x):
+    match x:
+        case int():
+            return 1
+        case str():
+            return 2
+        case _:
+            if (  # why none
+                x is None
+            ):
+                return 3
+            else:
+                return 4
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_chain_nested_in_the_rest_is_moved_verbatim_by_the_outer_fix() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    if isinstance(y, int):
+        c()
+    elif isinstance(y, str):
+        d()
+    else:
+        e()
+else:
+    f()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            if isinstance(y, int):
+                c()
+            elif isinstance(y, str):
+                d()
+            else:
+                e()
+        else:
+            f()
+"#,
+    );
+    assert_eq!(rule_diagnostics(&source).len(), 2);
+    assert_rewrite_at(&source, 0, Applicability::Safe, &expected);
+}
+
+#[test]
+fn a_fixed_partial_chain_is_a_reparsed_match_and_is_not_reported_again() {
+    let diagnostics = rule_diagnostics(PARTIAL);
+    let result = apply_fix(PARTIAL, &diagnostics[0]);
+    assert!(result.starts_with("match x:\n    case int():\n"));
+    assert_parses(&result);
+    assert!(rule_diagnostics(&result).is_empty());
+}
+
+// Applicability (check 3): the verdict of the prefix
+
+#[test]
+fn a_prefix_of_builtins_gives_a_safe_fix() {
+    assert_applicability(PARTIAL, Applicability::Safe);
+    assert_applicability(PARTIAL_CLASSES, Applicability::Safe);
+}
+
+#[test]
+fn a_prefix_of_safe_classes_gives_a_safe_fix() {
+    let source = format!(
+        "class Shape:\n    pass\n\n\n{}",
+        chain(&["isinstance(x, Shape)", "isinstance(x, str)", "x is None"])
+    );
+    assert_applicability(&source, Applicability::Safe);
+}
+
+#[test]
+fn a_class_in_the_prefix_that_is_not_proven_gives_an_unsafe_fix() {
+    for (label, source) in [
+        (
+            "dotted name",
+            chain(&[
+                "isinstance(x, numbers.Number)",
+                "isinstance(x, str)",
+                "x is None",
+            ]),
+        ),
+        (
+            "dotted name in the second arm",
+            chain(&[
+                "isinstance(x, int)",
+                "isinstance(x, numbers.Number)",
+                "x is None",
+            ]),
+        ),
+        (
+            "name bound nowhere",
+            chain(&["isinstance(x, int)", "isinstance(x, Number)", "x is None"]),
+        ),
+        (
+            "name in a tuple",
+            chain(&[
+                "isinstance(x, (int, Number))",
+                "isinstance(x, str)",
+                "x is None",
+            ]),
+        ),
+        (
+            "name in an or",
+            chain(&[
+                "isinstance(x, int) or isinstance(x, Number)",
+                "isinstance(x, str)",
+                "x is None",
+            ]),
+        ),
+        (
+            "safe class after the first position of a tuple",
+            format!(
+                "class Shape:\n    pass\n\n\n{}",
+                chain(&[
+                    "isinstance(x, (int, Shape))",
+                    "isinstance(x, str)",
+                    "x is None"
+                ])
+            ),
+        ),
+    ] {
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Unsafe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_dotted_class_in_the_prefix_gives_the_exact_unsafe_rewrite() {
+    assert_unsafe_rewrite(PARTIAL_UNSAFE, PARTIAL_UNSAFE_MATCH);
+}
+
+#[test]
+fn a_star_import_makes_a_partial_fix_unsafe() {
+    let source = format!("from m import *\n{PARTIAL}");
+    assert_unsafe_rewrite(&source, &format!("from m import *\n{PARTIAL_MATCH}"));
+}
+
+#[test]
+fn a_star_import_makes_a_partial_fix_of_a_safe_class_unsafe_too() {
+    let source = format!(
+        "from m import *\n\n\nclass Shape:\n    pass\n\n\n{}",
+        chain(&["isinstance(x, Shape)", "isinstance(x, str)", "x is None"])
+    );
+    assert_applicability(&source, Applicability::Unsafe);
+}
+
+#[test]
+fn a_star_import_and_a_bound_isinstance_give_a_display_only_partial_fix() {
+    let source = format!("from m import *\nisinstance = print\n{PARTIAL}");
+    assert_applicability(&source, Applicability::DisplayOnly);
+}
+
+#[test]
+fn binding_a_builtin_of_the_prefix_makes_a_partial_fix_unsafe() {
+    for (label, form) in BINDING_FORMS {
+        let source = format!("{}{PARTIAL_CLASSES}", binding(form, "int"));
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Unsafe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn binding_a_builtin_that_only_the_rest_uses_keeps_a_partial_fix_safe() {
+    for (label, form) in BINDING_FORMS {
+        let source = format!("{}{PARTIAL_CLASSES}", binding(form, "float"));
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Safe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_builtin_redefined_by_exactly_one_plain_module_level_class_is_a_safe_class_in_a_partial_chain()
+{
+    let source = format!("class int:\n    pass\n\n\n{PARTIAL_CLASSES}");
+    assert_applicability(&source, Applicability::Safe);
+}
+
+#[test]
+fn isinstance_bound_in_the_module_gives_a_display_only_partial_fix_with_the_rewrite_attached() {
+    for (label, form) in BINDING_FORMS {
+        let source = format!("{}{PARTIAL_CLASSES}", binding(form, "isinstance"));
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "{label}: {diagnostics:?}\n{source}");
+        let fix = diagnostics[0]
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: the rewrite is attached to:\n{source}"));
+        assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{label}");
+        let [edit] = fix.edits() else {
+            panic!("{label}: one edit is expected, got {:?}", fix.edits());
+        };
+        assert_eq!(edit.content, PARTIAL_CLASSES_MATCH.trim_end(), "{label}");
+    }
+}
+
+#[test]
+fn isinstance_bound_after_a_partial_chain_gives_a_display_only_fix() {
+    let source = format!("{PARTIAL}isinstance = print\n");
+    assert_display_only_rewrite(&source, &format!("{PARTIAL_MATCH}isinstance = print\n"));
+}
+
+#[test]
+fn a_patch_naming_no_single_builtin_gives_a_partial_chain_a_display_only_fix() {
+    for (label, form) in EVERY_BUILTIN_REBOUND_FORMS {
+        let source = format!("{form}{PARTIAL_CLASSES}");
+        let diagnostics = rule_diagnostics(&source);
+        assert_eq!(diagnostics.len(), 1, "{label}: {diagnostics:?}\n{source}");
+        let fix = diagnostics[0]
+            .fix
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: the rewrite is attached to:\n{source}"));
+        assert_eq!(fix.applicability(), Applicability::DisplayOnly, "{label}");
+        let [edit] = fix.edits() else {
+            panic!("{label}: one edit is expected, got {:?}", fix.edits());
+        };
+        assert_eq!(edit.content, PARTIAL_CLASSES_MATCH.trim_end(), "{label}");
+    }
+}
+
+#[test]
+fn harmless_statements_keep_a_partial_fix_safe() {
+    for (label, form) in HARMLESS_FORMS {
+        let source = format!("{form}{PARTIAL_CLASSES}");
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Safe),
+            "{label}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn a_class_in_the_rest_does_not_change_the_verdict() {
+    for rest in [
+        "isinstance(x, numbers.Number)",
+        "isinstance(x, Number)",
+        "isinstance(x, (int, Number))",
+        "isinstance(x, NUMBERS)",
+        "isinstance(x, float) or isinstance(x, collections.abc.Mapping)",
+        "isinstance(x, float, bytes)",
+        "isinstance(x, classinfo=float)",
+        "isinstance(x, type(None))",
+        "isinstance(x, bytes | str)",
+    ] {
+        let source = format!(
+            "{}elif {rest}:\n    pass\n",
+            chain(&["isinstance(x, int)", "isinstance(x, str)", "x is None",])
+        );
+        assert_eq!(
+            applicability_of(&source),
+            Some(Applicability::Safe),
+            "{rest}:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn an_imported_class_used_by_an_isinstance_arm_of_the_rest_keeps_the_fix_safe() {
+    let source = text(
+        r#"
+from numbers import Number
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+elif isinstance(x, Number):
+    d()
+else:
+    e()
+"#,
+    );
+    let expected = text(
+        r#"
+from numbers import Number
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None:
+            c()
+        elif isinstance(x, Number):
+            d()
+        else:
+            e()
+"#,
+    );
+    assert_safe_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_bound_class_of_the_rest_does_not_make_the_fix_unsafe_but_a_bound_class_of_the_prefix_does() {
+    let rest = format!("float = 1\n{PARTIAL_CLASSES}");
+    assert_applicability(&rest, Applicability::Safe);
+    let prefix = format!("str = 1\n{PARTIAL_CLASSES}");
+    assert_applicability(&prefix, Applicability::Unsafe);
+}
+
+// Applicability: the text of the whole statement, the rest included
+
+#[test]
+fn a_body_on_a_header_line_of_the_prefix_gives_a_display_only_partial_rewrite() {
+    let source = text(
+        r#"
+if isinstance(x, int): a()
+elif isinstance(x, str): b()
+elif x is None:
+    c()
+else:
+    d()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int(): a()
+    case str(): b()
+    case _:
+        if x is None:
+            c()
+        else:
+            d()
+"#,
+    );
+    assert_display_only_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_body_on_a_header_line_of_the_rest_gives_a_display_only_partial_rewrite() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None: c()
+else: d()
+"#,
+    );
+    let expected = text(
+        r#"
+match x:
+    case int():
+        a()
+    case str():
+        b()
+    case _:
+        if x is None: c()
+        else: d()
+"#,
+    );
+    assert_display_only_rewrite(&source, &expected);
+}
+
+#[test]
+fn a_backslash_line_continuation_in_a_body_of_the_prefix_or_of_the_rest_gives_a_display_only_fix() {
+    let in_the_prefix = text(
+        r#"
+if isinstance(x, int):
+    total = 1 + \
+        2
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+"#,
+    );
+    assert_applicability(&in_the_prefix, Applicability::DisplayOnly);
+    let in_the_rest = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    total = 1 + \
+        2
+else:
+    d()
+"#,
+    );
+    assert_applicability(&in_the_rest, Applicability::DisplayOnly);
+}
+
+#[test]
+fn a_line_continuation_in_the_rest_beats_an_unsafe_prefix() {
+    let source = text(
+        r#"
+if isinstance(x, numbers.Number):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None: c()
+"#,
+    );
+    assert_applicability(&source, Applicability::DisplayOnly);
+}
+
+#[test]
+fn a_comment_between_a_keyword_and_the_colon_of_a_header_of_the_prefix_gets_no_fix() {
+    let in_the_if = text(
+        r#"
+if (isinstance(x, int)  # int
+        or isinstance(x, float)):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+"#,
+    );
+    assert_reported_without_a_fix(&in_the_if);
+    let in_an_elif = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif (  # why str
+    isinstance(x, str)
+):
+    b()
+elif x is None:
+    c()
+else:
+    d()
+"#,
+    );
+    assert_reported_without_a_fix(&in_an_elif);
+}
+
+#[test]
+fn a_comment_in_a_header_of_the_prefix_beats_every_other_kind_in_a_partial_chain() {
+    let source = text(
+        r#"
+isinstance = print
+if (isinstance(x, numbers.Number)  # a comment
+        or isinstance(x, int)):
+    a()
+elif isinstance(x, str): b()
+elif x is None:
+    c()
+"#,
+    );
+    assert_reported_without_a_fix(&source);
+}
+
+#[test]
+fn a_multi_line_string_in_a_body_gets_no_fix_in_the_prefix_and_in_the_rest() {
+    let in_the_prefix = text(
+        r#"
+if isinstance(x, int):
+    text = """first
+    second"""
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+"#,
+    );
+    assert_reported_without_a_fix(&in_the_prefix);
+    let in_an_arm_of_the_rest = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    text = """first
+    second"""
+else:
+    d()
+"#,
+    );
+    assert_reported_without_a_fix(&in_an_arm_of_the_rest);
+    let in_the_else = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+else:
+    text = """first
+    second"""
+"#,
+    );
+    assert_reported_without_a_fix(&in_the_else);
+}
+
+#[test]
+fn a_bracket_continuation_at_column_zero_in_the_rest_gets_no_fix() {
+    let source = text(
+        r#"
+def f(x):
+    if isinstance(x, int):
+        return 1
+    elif isinstance(x, str):
+        return 2
+    elif x is None:
+        return [
+"a",
+        ]
+    else:
+        return 4
+"#,
+    );
+    assert_reported_without_a_fix(&source);
+}
+
+// fix_source: which fixes of a partial chain are applied
+
+#[test]
+fn a_safe_partial_fix_is_applied_by_a_plain_fix_and_is_stable() {
+    let result = fixed(PARTIAL, false);
+    assert_eq!(result.fixed, 1);
+    assert_eq!(result.introduced_syntax_error, None);
+    assert_eq!(result.source, PARTIAL_MATCH);
+    assert!(
+        result.diagnostics.is_empty(),
+        "got {:?}",
+        result.diagnostics
+    );
+    let again = fixed(&result.source, false);
+    assert_eq!(again.fixed, 0);
+    assert_eq!(again.source, result.source);
+}
+
+#[test]
+fn an_unsafe_partial_fix_needs_unsafe_fixes_and_is_then_stable() {
+    let plain = fixed(PARTIAL_UNSAFE, false);
+    assert_eq!(plain.fixed, 0);
+    assert_eq!(plain.source, PARTIAL_UNSAFE);
+    let remaining: Vec<&Diagnostic> = plain.diagnostics.iter().filter(|d| is_knr002(d)).collect();
+    assert_eq!(remaining.len(), 1, "got {remaining:?}");
+    assert_eq!(
+        remaining[0].fix.as_ref().map(|fix| fix.applicability()),
+        Some(Applicability::Unsafe)
+    );
+    let both = fixed(PARTIAL_UNSAFE, true);
+    assert_eq!(both.fixed, 1);
+    assert_eq!(both.introduced_syntax_error, None);
+    assert_eq!(both.source, PARTIAL_UNSAFE_MATCH);
+    let again = fixed(&both.source, true);
+    assert_eq!(again.fixed, 0);
+    assert_eq!(again.source, both.source);
+}
+
+#[test]
+fn an_unsafe_class_in_the_rest_does_not_hold_back_a_plain_fix() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    c()
+elif isinstance(x, numbers.Number):
+    d()
+"#,
+    );
+    let result = fixed(&source, false);
+    assert_eq!(result.fixed, 1);
+    assert!(result.source.starts_with("match x:\n"));
+    assert!(
+        result
+            .source
+            .contains("elif isinstance(x, numbers.Number):")
+    );
+    assert_parses(&result.source);
+}
+
+#[test]
+fn a_display_only_partial_chain_is_never_applied() {
+    let source = format!("isinstance = print\n{PARTIAL}");
+    for unsafe_fixes in [false, true] {
+        let result = fixed(&source, unsafe_fixes);
+        assert_eq!(result.fixed, 0, "unsafe_fixes {unsafe_fixes}");
+        assert_eq!(result.source, source, "unsafe_fixes {unsafe_fixes}");
+        let remaining: Vec<&Diagnostic> =
+            result.diagnostics.iter().filter(|d| is_knr002(d)).collect();
+        assert_eq!(remaining.len(), 1, "got {remaining:?}");
+        assert_eq!(
+            remaining[0].fix.as_ref().map(|fix| fix.applicability()),
+            Some(Applicability::DisplayOnly)
+        );
+    }
+}
+
+#[test]
+fn a_partial_chain_without_a_fix_is_left_alone() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x is None:
+    text = """first
+    second"""
+"#,
+    );
+    assert_reported_without_a_fix(&source);
+    for unsafe_fixes in [false, true] {
+        let result = fixed(&source, unsafe_fixes);
+        assert_eq!(result.fixed, 0);
+        assert_eq!(result.source, source);
+    }
+}
+
+#[test]
+fn an_equality_chain_in_the_rest_is_converted_by_the_next_pass_and_the_result_is_stable() {
+    let source = text(
+        r#"
+if isinstance(x, int):
+    a()
+elif isinstance(x, str):
+    b()
+elif x == "a":
+    c()
+elif x == "b":
+    d()
+elif x == "c":
+    e()
+"#,
+    );
+    let diagnostics = lint(&source);
+    assert_eq!(diagnostics.len(), 1, "got {diagnostics:?}");
+    assert!(is_knr002(&diagnostics[0]), "got {diagnostics:?}");
+    let result = fixed(&source, true);
+    assert_eq!(result.introduced_syntax_error, None);
+    assert!(
+        result.source.starts_with(
+            "match x:\n    case int():\n        a()\n    case str():\n        b()\n    case _:\n        match x:\n            case \"a\":\n"
+        ),
+        "got:\n{}",
+        result.source
+    );
+    assert!(!result.source.contains("elif"), "got:\n{}", result.source);
+    assert_parses(&result.source);
+    let again = fixed(&result.source, true);
+    assert_eq!(again.fixed, 0);
+    assert_eq!(again.source, result.source);
+}
+
+#[test]
+fn a_partial_chain_in_a_knr001_arm_is_converted_and_stable() {
+    let source = text(
+        r#"
+def f(status, kind):
+    if status == 1:
+        if isinstance(kind, int):
+            return "a"
+        elif isinstance(kind, str):
+            return "b"
+        elif kind is None:
+            return "c"
+    elif status == 2:
+        return "two"
+    else:
+        return "other"
+"#,
+    );
+    let result = fixed(&source, false);
+    assert_eq!(result.introduced_syntax_error, None);
+    assert_eq!(result.fixed, 2);
+    assert!(
+        result.source.contains("case int():"),
+        "got:\n{}",
+        result.source
+    );
+    assert!(
+        result.source.contains("case _:\n"),
+        "got:\n{}",
+        result.source
+    );
+    assert!(
+        !result.source.contains("isinstance"),
+        "got:\n{}",
+        result.source
+    );
+    assert_parses(&result.source);
+    let again = fixed(&result.source, false);
+    assert_eq!(again.fixed, 0);
+    assert_eq!(again.source, result.source);
+}
+
+// The fixture: the partial cases
+
+/// The row of the `if` of every `partial_*` function of the fixture: the line below the
+/// `# expect: KNR002` marker inside the function.
+fn partial_fixture_rows() -> Vec<usize> {
+    let lines: Vec<&str> = FIXTURE.lines().collect();
+    let mut rows = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.starts_with("def partial_") {
+            continue;
+        }
+        let marker = lines[index + 1..]
+            .iter()
+            .take_while(|next| !next.starts_with("def ") && !next.starts_with("class "))
+            .position(|next| next.trim() == "# expect: KNR002")
+            .unwrap_or_else(|| panic!("no `# expect: KNR002` in `{line}`"));
+        rows.push(index + marker + 3);
+    }
+    rows
+}
+
+#[test]
+fn the_fixture_has_many_partial_cases_and_all_are_reported() {
+    let rows = partial_fixture_rows();
+    assert!(rows.len() >= 25, "{} partial cases", rows.len());
+    let map = SourceMap::new(FIXTURE);
+    let reported: BTreeSet<usize> = lint(FIXTURE)
+        .iter()
+        .map(|d| map.location(d.range.start()).row)
+        .collect();
+    for row in rows {
+        assert!(reported.contains(&row), "row {row} is not reported");
+    }
+}
+
+#[test]
+fn the_flipped_fixture_cases_are_renamed_partial_and_none_is_marked_ok() {
+    let lines: Vec<&str> = FIXTURE.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim().starts_with("# ok:") {
+            let function = lines[..index]
+                .iter()
+                .rev()
+                .find(|line| line.starts_with("def "))
+                .expect("a marker sits in a function");
+            assert!(
+                !function.starts_with("def partial_"),
+                "{function} is marked ok"
+            );
+        }
+    }
+    for name in [
+        "keyword_argument",
+        "one_argument",
+        "three_arguments",
+        "union_in_the_last_arm",
+        "negated_isinstance_in_the_last_arm",
+        "isinstance_then_is_none",
+    ] {
+        assert!(
+            !FIXTURE.contains(&format!("def {name}(")),
+            "{name} is a partial case now and is renamed"
+        );
+    }
+}
+
+#[test]
+fn the_partial_cases_of_the_fixture_hold_every_kind_of_fix() {
+    let map = SourceMap::new(FIXTURE);
+    let rows: BTreeSet<usize> = partial_fixture_rows().into_iter().collect();
+    let applicabilities: Vec<Option<Applicability>> = lint(FIXTURE)
+        .iter()
+        .filter(|d| rows.contains(&map.location(d.range.start()).row))
+        .map(|d| d.fix.as_ref().map(|fix| fix.applicability()))
+        .collect();
+    for expected in [
+        Some(Applicability::Safe),
+        Some(Applicability::Unsafe),
+        Some(Applicability::DisplayOnly),
+        None,
+    ] {
+        assert!(
+            applicabilities.contains(&expected),
+            "the partial cases hold no diagnostic with the fix {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn a_partial_case_of_the_fixture_is_fixed_to_a_wildcard_with_the_rest_inside() {
+    let result = fixed(FIXTURE, true);
+    assert!(
+        result.source.contains(
+            "        case _:\n            if value is None:\n                return \"none\"\n"
+        ),
+        "no partial rewrite in the fixed fixture"
+    );
 }

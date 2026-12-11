@@ -6,6 +6,11 @@
 //! rule shares with KNR001; what decides whether the rewrite is equivalent stays here. The
 //! semantics are in `docs/rules/KNR002.md`.
 //!
+//! A chain whose first arms are `isinstance` checks and a later one is not is converted in part:
+//! the prefix becomes `case` arms and the rest stays an `if`/`elif`/`else` under `case _:`. Only
+//! the classes of the prefix count for the verdict, and the prefix plus the `case _:` must reach
+//! `min-branches`.
+//!
 //! Why the rewrite is equivalent. `case C():` with no arguments is `isinstance(subject, C)`,
 //! evaluated on the first arm that reaches it and by the interpreter's own `isinstance`, so the
 //! chain and the `match` pick the same arm when four things hold:
@@ -118,6 +123,10 @@ fn analyze(
         return None;
     }
     let chain = parse_chain(stmt)?;
+    let prefix_len = chain.patterns.len();
+    if prefix_len < conditions(stmt).len() && prefix_len + 1 < min_branches {
+        return None;
+    }
     let (arms, bail_out) = match_chain::arms(stmt, chain.patterns, source, comment_ranges)?;
     let first_arm = arms.first()?;
 
@@ -145,40 +154,69 @@ fn analyze(
     })
 }
 
-/// Parses every condition of the chain: `None` unless each is an `isinstance` check, or an `or`
-/// of them, on one subject, against a name, a dotted name or a non-empty tuple of them.
+/// Parses the conditions of the chain from the first: the longest prefix of conditions that are
+/// each an `isinstance` check, or an `or` of them, on one subject, against a name, a dotted name
+/// or a non-empty tuple of them. The prefix ends at the first condition that is not one (the
+/// subject of the chain is the one of its first condition); `None` when the first is not.
 fn parse_chain(stmt: &StmtIf) -> Option<ParsedChain> {
     let mut subject: Option<String> = None;
     let mut patterns = Vec::new();
     let mut classes = Vec::new();
     for condition in conditions(stmt) {
-        let mut operands = Vec::new();
-        flatten_or(condition, &mut operands);
-        let mut condition_patterns = Vec::new();
-        for operand in operands {
-            let (checked, class_info) = isinstance_call(operand)?;
-            let text = dotted_text(checked)?;
-            if subject.get_or_insert_with(|| text.clone()) != &text {
-                return None;
-            }
-            let items: Vec<&Expr> = match class_info {
-                Expr::Tuple(tuple) if tuple.elts.is_empty() => return None,
-                Expr::Tuple(tuple) => tuple.elts.iter().collect(),
-                single => vec![single],
-            };
-            for (position, item) in items.into_iter().enumerate() {
-                let name = dotted_text(item)?;
-                condition_patterns.push(CasePattern {
-                    range: item.range(),
-                    canonical: Some(format!("{name}()")),
-                    kind: PatternKind::Class,
-                });
-                classes.push(ClassRef { name, position });
-            }
-        }
-        patterns.push(condition_patterns);
+        let Some(parsed) = parse_condition(condition, subject.as_deref()) else {
+            break;
+        };
+        subject.get_or_insert(parsed.subject);
+        patterns.push(parsed.patterns);
+        classes.extend(parsed.classes);
     }
     Some(ParsedChain {
+        subject: subject?,
+        patterns,
+        classes,
+    })
+}
+
+/// One condition accepted by [`parse_condition`].
+struct ParsedCondition {
+    /// Canonical dotted text of the subject.
+    subject: String,
+    /// The class patterns of the condition, in source order.
+    patterns: Vec<CasePattern>,
+    /// The classes the condition names, in source order.
+    classes: Vec<ClassRef>,
+}
+
+/// Parses one `if`/`elif` condition: `None` unless it is an `isinstance` check, or an `or` of
+/// them, on one subject (`expected` when the chain has one already).
+fn parse_condition(condition: &Expr, expected: Option<&str>) -> Option<ParsedCondition> {
+    let mut operands = Vec::new();
+    flatten_or(condition, &mut operands);
+    let mut subject = expected.map(str::to_string);
+    let mut patterns = Vec::new();
+    let mut classes = Vec::new();
+    for operand in operands {
+        let (checked, class_info) = isinstance_call(operand)?;
+        let text = dotted_text(checked)?;
+        if subject.get_or_insert_with(|| text.clone()) != &text {
+            return None;
+        }
+        let items: Vec<&Expr> = match class_info {
+            Expr::Tuple(tuple) if tuple.elts.is_empty() => return None,
+            Expr::Tuple(tuple) => tuple.elts.iter().collect(),
+            single => vec![single],
+        };
+        for (position, item) in items.into_iter().enumerate() {
+            let name = dotted_text(item)?;
+            patterns.push(CasePattern {
+                range: item.range(),
+                canonical: Some(format!("{name}()")),
+                kind: PatternKind::Class,
+            });
+            classes.push(ClassRef { name, position });
+        }
+    }
+    Some(ParsedCondition {
         subject: subject?,
         patterns,
         classes,

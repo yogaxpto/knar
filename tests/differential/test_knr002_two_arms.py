@@ -15,7 +15,13 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from knr002_harness import run
-from knr002_two_arms_harness import RULE, arguments_for, chain_instances, without_config
+from knr002_two_arms_harness import (
+    RULE,
+    arguments_for,
+    chain_constants,
+    chain_instances,
+    without_config,
+)
 
 EXPECTED = shared.expect_cases(RULE)
 EXPECT_LINES = frozenset(line for case in EXPECTED for line in case.chain_lines)
@@ -107,7 +113,7 @@ def test_the_fixed_function_does_what_the_original_did_on_generated_inputs(case,
 @pytest.mark.parametrize("case", EXPECTED, ids=lambda case: case.name)
 def test_the_fixed_function_does_what_the_original_did_for_every_instance_its_chains_check(case):
     assert_fixed(case)
-    instances = chain_instances(case)
+    instances = [*chain_instances(case), *chain_constants(case)]
     assert instances, f"{case.name}: no instance of a class its chains check"
 
     for leaves in product(instances, repeat=len(case.params)):

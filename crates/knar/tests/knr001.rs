@@ -159,6 +159,10 @@ fn write(dir: &Path, relative: &str, content: &str) {
     fs::write(path, content).expect("the file is written");
 }
 
+fn read(dir: &Path, relative: &str) -> String {
+    fs::read_to_string(dir.join(relative)).expect("the file is read")
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -1081,4 +1085,88 @@ fn a_malformed_pyproject_is_a_config_error_even_with_the_flag() {
         "stdout: {}",
         stdout(&output)
     );
+}
+
+// Partial chains: the first arms fit a `match`, a later one does not
+
+/// Three arms and an `else`: the first two compare `x` with a literal, the third calls
+/// `other(x)`, which no `case` can hold.
+const PARTIAL_CHAIN: &str = "\
+def handle(x):
+    if x == 1:
+        return \"one\"
+    elif x == 2:
+        return \"two\"
+    elif other(x):
+        return \"other\"
+    else:
+        return \"else\"
+";
+
+/// The prefix is two `case` arms, the rest of the chain, `elif` turned into `if`, sits
+/// under `case _:`.
+const PARTIAL_CHAIN_FIXED: &str = "\
+def handle(x):
+    match x:
+        case 1:
+            return \"one\"
+        case 2:
+            return \"two\"
+        case _:
+            if other(x):
+                return \"other\"
+            else:
+                return \"else\"
+";
+
+#[test]
+fn fix_converts_the_prefix_of_a_partial_chain_and_nests_the_rest_under_case_underscore() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py310"]);
+
+    assert_eq!(
+        read(tmp.path(), "a.py"),
+        PARTIAL_CHAIN_FIXED,
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "Found 1 error (1 fixed, 0 remaining).\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(0));
+}
+
+#[test]
+fn a_second_fix_of_a_partial_chain_changes_nothing() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_CHAIN);
+    check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py310"]);
+    let after_first = read(tmp.path(), "a.py");
+    assert_eq!(after_first, PARTIAL_CHAIN_FIXED);
+
+    let second = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py310"]);
+
+    assert_clean(&second);
+    assert_eq!(read(tmp.path(), "a.py"), after_first);
+}
+
+#[test]
+fn a_partial_chain_is_not_reported_below_python_3_10() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert!(
+        !stdout(&output).contains("KNR001"),
+        "stdout: {}",
+        stdout(&output)
+    );
+    assert_clean(&output);
 }

@@ -9,7 +9,13 @@
 //! [`match_chain`], which this rule shares with the other rules that rewrite a chain; what
 //! decides whether the rewrite is equivalent stays here.
 //!
-//! On a target below Python 3.10 there is no `match`: the rule then reports only the chains
+//! A chain whose first arms fit and whose next arm does not (a different subject, a bare name, a
+//! call, ...) or has a reason of its own to be display-only (`== True`, a set, a float compared
+//! first, ...) is partial: [`analyze_for_match`] gives the arms that fit, as long as the chain
+//! has `min-branches` arms counting the `case _:` that holds the rest, and the fix keeps the rest
+//! verbatim under `case _:`. The verdict is the prefix's. [`analyze`] is the whole chain only.
+//!
+//! On a target below Python 3.10 there is no `match`: the rule then reports only the whole chains
 //! [`dict_dispatch`] accepts, with an `Unsafe` dict dispatch fix, and nothing else.
 //!
 //! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
@@ -109,7 +115,7 @@ struct Comparison<'a> {
     right: &'a Expr,
 }
 
-/// What the patterns of a chain contain, gathered while they are parsed.
+/// What the patterns of one condition, or of a chain, contain, gathered while they are parsed.
 #[derive(Default)]
 struct Findings {
     patterns: Vec<(CasePattern, ValueKey)>,
@@ -117,6 +123,32 @@ struct Findings {
     singleton_in_membership: bool,
     set_membership: bool,
     literal_compared_first: bool,
+}
+
+impl Findings {
+    /// Whether the condition alone makes the chain display-only (every reason of [`NoFixReason`]
+    /// that is a property of one arm). A chain stops being converted as a whole at such an arm.
+    fn has_reason(&self) -> bool {
+        self.equals_singleton
+            || self.singleton_in_membership
+            || self.set_membership
+            || self.literal_compared_first
+    }
+
+    /// The findings of the conditions together.
+    fn merge(parsed: Vec<Findings>) -> (Vec<usize>, Findings) {
+        let mut all = Findings::default();
+        let mut counts = Vec::new();
+        for findings in parsed {
+            counts.push(findings.patterns.len());
+            all.patterns.extend(findings.patterns);
+            all.equals_singleton |= findings.equals_singleton;
+            all.singleton_in_membership |= findings.singleton_in_membership;
+            all.set_membership |= findings.set_membership;
+            all.literal_compared_first |= findings.literal_compared_first;
+        }
+        (counts, all)
+    }
 }
 
 /// [`analyze_with`] with the default minimum of branches.
@@ -129,8 +161,56 @@ pub(crate) fn analyze(
     analyze_with(stmt, source, comment_ranges, crate::DEFAULT_MIN_BRANCHES)
 }
 
-/// Parses the chain headed by `stmt`, which needs at least `min_branches` arms. `None` means the
-/// chain is not reported.
+/// Parses the chain headed by `stmt` for a `match` rewrite. `None` means the chain is not
+/// reported.
+///
+/// The whole chain is the result when every arm fits and none has a reason of its own to be
+/// display-only, and it needs at least `min_branches` arms. Otherwise the result is the prefix of
+/// arms before the first arm that does not fit (a different subject, a bare name, a call, ...) or
+/// that has such a reason ([`Findings::has_reason`]), when the prefix has an arm, and the prefix
+/// plus the `case _:` that holds the rest of the chain makes `min_branches` arms: the chain is
+/// partial, [`IfChain::arms`] holds the prefix only and the rest stays an `if` chain under
+/// `case _:`. A chain with no such prefix is the whole chain with its reasons when every arm fits,
+/// and is not reported otherwise.
+fn analyze_for_match(
+    stmt: &StmtIf,
+    source: &str,
+    comment_ranges: &CommentRanges,
+    min_branches: usize,
+) -> Option<IfChain> {
+    let (subject, mut parsed) = parse_arms(stmt, source)?;
+    let total = conditions(stmt).len();
+    let fitting = fitting_len(&parsed);
+    let prefix = parsed[..fitting]
+        .iter()
+        .flatten()
+        .position(Findings::has_reason)
+        .unwrap_or(fitting);
+    let mut remainder = Vec::new();
+    if (1..total).contains(&prefix) && prefix + 1 >= min_branches {
+        remainder = parsed
+            .split_off(prefix)
+            .into_iter()
+            .flatten()
+            .flat_map(|findings| findings.patterns)
+            .collect();
+    } else if fitting < total || stmt.elif_else_clauses.len() + 1 < min_branches {
+        return None;
+    }
+    let prefix_findings = parsed.into_iter().flatten().collect();
+    build_chain(
+        stmt,
+        &subject,
+        prefix_findings,
+        remainder,
+        source,
+        comment_ranges,
+    )
+}
+
+/// Parses the whole chain headed by `stmt`, which needs at least `min_branches` arms, every one
+/// of them fitting the rule. `None` means the chain is not reported. The chain of a dict dispatch
+/// is always this one: never partial.
 pub(crate) fn analyze_with(
     stmt: &StmtIf,
     source: &str,
@@ -140,23 +220,9 @@ pub(crate) fn analyze_with(
     if stmt.elif_else_clauses.len() + 1 < min_branches {
         return None;
     }
-    let comparisons = conditions(stmt)
-        .into_iter()
-        .map(comparisons_of)
-        .collect::<Option<Vec<_>>>()?;
-
-    let first = comparisons.first()?.first()?;
-    let candidates = [dotted_text(first.left), dotted_text(first.right)];
-    for (index, candidate) in candidates.iter().enumerate() {
-        let Some(subject) = candidate else { continue };
-        if candidates[..index].contains(candidate) {
-            continue;
-        }
-        if let Some(found) = parse_chain(&comparisons, subject, source) {
-            return build_chain(stmt, subject, found, source, comment_ranges);
-        }
-    }
-    None
+    let (subject, parsed) = parse_arms(stmt, source)?;
+    let parsed = parsed.into_iter().collect::<Option<Vec<_>>>()?;
+    build_chain(stmt, &subject, parsed, Vec::new(), source, comment_ranges)
 }
 
 /// Reports `stmt` when it is a chain [`analyze`] accepts. A chain is reported once, on its
@@ -167,7 +233,7 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
         return;
     }
     let min_branches = checker.rule_options().if_chain_to_match.min_branches;
-    let Some(chain) = analyze_with(
+    let Some(chain) = analyze_for_match(
         stmt,
         checker.source(),
         checker.comment_ranges(),
@@ -267,23 +333,55 @@ fn comparisons_of(condition: &Expr) -> Option<Vec<Comparison<'_>>> {
         .collect()
 }
 
-/// Parses every comparison of every condition against `subject`, in source order.
-/// The result has one list of patterns per condition.
-fn parse_chain(
-    comparisons: &[Vec<Comparison<'_>>],
+/// Chooses the subject of the chain and parses every condition against it: one [`Findings`] per
+/// condition, `None` for a condition that does not fit. The subject is the left or the right
+/// operand of the first comparison, whichever lets more leading conditions fit (the left one when
+/// equal). `None` when not even the first condition fits.
+fn parse_arms(stmt: &StmtIf, source: &str) -> Option<(String, Vec<Option<Findings>>)> {
+    let comparisons: Vec<Option<Vec<Comparison<'_>>>> =
+        conditions(stmt).into_iter().map(comparisons_of).collect();
+    let first = comparisons.first()?.as_ref()?.first()?;
+    let candidates = [dotted_text(first.left), dotted_text(first.right)];
+    let mut best: Option<(String, Vec<Option<Findings>>)> = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(subject) = candidate else { continue };
+        if candidates[..index].contains(candidate) {
+            continue;
+        }
+        let parsed = parse_conditions(&comparisons, subject, source);
+        let best_len = best.as_ref().map_or(0, |(_, found)| fitting_len(found));
+        if fitting_len(&parsed) > best_len {
+            best = Some((subject.clone(), parsed));
+        }
+    }
+    best
+}
+
+/// How many conditions, from the first, fit.
+fn fitting_len(parsed: &[Option<Findings>]) -> usize {
+    parsed
+        .iter()
+        .take_while(|findings| findings.is_some())
+        .count()
+}
+
+/// Parses the comparisons of each condition against `subject`, in source order; `None` for a
+/// condition that does not fit.
+fn parse_conditions(
+    comparisons: &[Option<Vec<Comparison<'_>>>],
     subject: &str,
     source: &str,
-) -> Option<(Vec<usize>, Findings)> {
-    let mut findings = Findings::default();
-    let mut counts = Vec::new();
-    for condition in comparisons {
-        let before = findings.patterns.len();
-        for comparison in condition {
-            parse_comparison(comparison, subject, source, &mut findings)?;
-        }
-        counts.push(findings.patterns.len() - before);
-    }
-    Some((counts, findings))
+) -> Vec<Option<Findings>> {
+    comparisons
+        .iter()
+        .map(|condition| {
+            let mut findings = Findings::default();
+            let fits = condition.as_ref()?.iter().all(|comparison| {
+                parse_comparison(comparison, subject, source, &mut findings).is_some()
+            });
+            fits.then_some(findings)
+        })
+        .collect()
 }
 
 fn is_subject(expr: &Expr, subject: &str) -> bool {
@@ -445,14 +543,18 @@ fn number_key(number: &Number, negative: bool, range: TextRange, source: &str) -
     }
 }
 
-/// Assembles the arms (headers and bodies) and decides the verdict.
+/// Assembles the arms (headers and bodies) of the conditions parsed, which are the whole chain or
+/// its prefix, and decides the verdict. `remainder` holds the patterns of the arms of the rest of a
+/// partial chain that fit the rule: a value of the prefix compared again there is a duplicate.
 fn build_chain(
     stmt: &StmtIf,
     subject: &str,
-    (counts, findings): (Vec<usize>, Findings),
+    parsed: Vec<Findings>,
+    remainder: Vec<(CasePattern, ValueKey)>,
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<IfChain> {
+    let (counts, findings) = Findings::merge(parsed);
     let (patterns, keys): (Vec<CasePattern>, Vec<ValueKey>) = findings.patterns.into_iter().unzip();
     let mut remaining = patterns.into_iter();
     let per_condition = counts
@@ -466,7 +568,13 @@ fn build_chain(
         .iter()
         .flat_map(|arm| &arm.patterns)
         .zip(&keys)
-        .find_map(|(pattern, key)| (!seen.insert(key)).then(|| source[pattern.range].to_string()));
+        .find_map(|(pattern, key)| (!seen.insert(key)).then(|| source[pattern.range].to_string()))
+        .or_else(|| {
+            remainder.iter().find_map(|(pattern, key)| {
+                seen.contains(key)
+                    .then(|| source[pattern.range].to_string())
+            })
+        });
     let verdict = if let Some(value) = duplicate {
         Verdict::NoFix(NoFixReason::DuplicatePattern(value))
     } else if findings.equals_singleton {
@@ -497,6 +605,9 @@ fn build_chain(
 
 #[cfg(test)]
 mod dispatch_tests;
+
+#[cfg(test)]
+mod partial_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1178,7 +1289,6 @@ elif status == 3:
     #[test]
     fn differing_subjects_are_not_reported() {
         assert_not_reported(&chain(&["status == 1", "other == 2", "status == 3"]));
-        assert_not_reported(&chain(&["status == 1", "status == 2", "other == 3"]));
         assert_not_reported(&chain(&["other == 1", "status == 2", "status == 3"]));
         assert_not_reported(&chain(&["status == 1", "status.kind == 2", "status == 3"]));
         assert_not_reported(&chain(&["a.b == 1", "a.c == 2", "a.b == 3"]));
@@ -1203,7 +1313,6 @@ elif status == 3:
             for conditions in [
                 [bare_condition, "status == 2", "status == 3"],
                 ["status == 1", bare_condition, "status == 3"],
-                ["status == 1", "status == 2", bare_condition],
             ] {
                 assert_not_reported(&chain(&conditions));
             }
@@ -1253,7 +1362,6 @@ elif status == 3:
         for condition in conditions {
             assert_not_reported(&chain(&["status == 1", condition, "status == 3"]));
             assert_not_reported(&chain(&[condition, "status == 2", "status == 3"]));
-            assert_not_reported(&chain(&["status == 1", "status == 2", condition]));
         }
     }
 
@@ -1287,7 +1395,6 @@ elif status == 3:
             for conditions in [
                 [condition, "status == 5", "status == 6"],
                 ["status == 1", condition, "status == 6"],
-                ["status == 1", "status == 5", condition],
             ] {
                 assert_not_reported(&chain(&conditions));
             }
@@ -1391,9 +1498,8 @@ elif status == 3:
     }
 
     #[test]
-    fn equality_with_a_singleton_in_a_later_arm_or_an_or_has_no_fix() {
+    fn equality_with_a_singleton_in_an_or_of_the_second_arm_has_no_fix() {
         for conditions in [
-            ["status == 1", "status == 2", "status == None"],
             [
                 "status == 1",
                 "status == 2 or status == True",
@@ -1401,8 +1507,8 @@ elif status == 3:
             ],
             [
                 "status == 1",
-                "status in (2, 3)",
                 "status == 5 or status == False",
+                "status in (2, 3)",
             ],
         ] {
             let found = expect_chain(&chain(&conditions));
@@ -1601,14 +1707,23 @@ elif status == 3:
             .collect()
     }
 
+    /// Chains of three arms where `condition` is the first or the second arm. A later arm that
+    /// makes the whole chain display-only ends a prefix of two arms and is a partial chain.
+    fn with_condition_in_the_first_two_positions(condition: &str) -> Vec<String> {
+        with_condition_at_every_position(condition)
+            .into_iter()
+            .take(2)
+            .collect()
+    }
+
     #[test]
-    fn a_set_membership_in_any_arm_has_no_fix() {
+    fn a_set_membership_in_the_first_two_arms_has_no_fix() {
         for condition in [
             "status in {1, 2}",
             "status in {1}",
             "status in {\"a\", b\"b\"}",
         ] {
-            for source in with_condition_at_every_position(condition) {
+            for source in with_condition_in_the_first_two_positions(condition) {
                 assert_eq!(
                     expect_chain(&source).verdict,
                     Verdict::NoFix(NoFixReason::SetMembership),
@@ -1632,7 +1747,7 @@ elif status == 3:
     }
 
     #[test]
-    fn a_flipped_float_complex_or_dotted_name_has_no_fix() {
+    fn a_flipped_float_complex_or_dotted_name_in_the_first_two_arms_has_no_fix() {
         let values = [
             "1.5",
             "-2.5",
@@ -1644,7 +1759,7 @@ elif status == 3:
             "mod.Color.RED",
         ];
         for value in values {
-            for source in with_condition_at_every_position(&format!("{value} == status")) {
+            for source in with_condition_in_the_first_two_positions(&format!("{value} == status")) {
                 assert_eq!(
                     expect_chain(&source).verdict,
                     Verdict::NoFix(NoFixReason::LiteralComparedFirst),
@@ -1664,7 +1779,7 @@ elif status == 3:
     }
 
     #[test]
-    fn a_float_or_complex_item_in_a_tuple_or_list_membership_has_no_fix() {
+    fn a_float_or_complex_item_in_a_tuple_or_list_membership_in_the_first_two_arms_has_no_fix() {
         let conditions = [
             "status in (1.5, 2)",
             "status in (1, 2.5)",
@@ -1675,7 +1790,7 @@ elif status == 3:
             "status in (\"a\", 1e3)",
         ];
         for condition in conditions {
-            for source in with_condition_at_every_position(condition) {
+            for source in with_condition_in_the_first_two_positions(condition) {
                 assert_eq!(
                     expect_chain(&source).verdict,
                     Verdict::NoFix(NoFixReason::LiteralComparedFirst),
@@ -1903,10 +2018,10 @@ elif status == 2:
         let sources = [
             chain(&["status in {1, 2}", "status == 3", "status == 4"]),
             chain(&["status == 1", "status in {2, 3}", "status == 4"]),
-            chain(&["status == 1", "status == 2", "status in {3}"]),
+            chain(&["status == 1", "status in {3}", "status == 4"]),
             chain(&["1.5 == status", "status == 2", "status == 3"]),
             chain(&["status == 1", "-2.5 == status", "status == 3"]),
-            chain(&["status == 1", "status == 2", "1j == status"]),
+            chain(&["1j == status", "status == 2", "status == 3"]),
             chain(&["Color.RED == status", "status == 2", "status == 3"]),
             chain(&["status == 1", "mod.Color.RED == status", "status == 3"]),
             chain(&["status in (1.5, 2)", "status == 3", "status == 4"]),

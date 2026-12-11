@@ -1629,8 +1629,44 @@ fn a_bare_name_as_a_compared_value_is_not_reported() {
 #[test]
 fn arithmetic_as_a_compared_value_is_not_reported() {
     assert_never_reported(&expression_chain(&["x == 1", "x == item + 1", "x == 3"]));
-    assert_never_reported(&expression_chain(&["x == 1", "x == 2", "x == LIMIT * 2"]));
     assert_never_reported(&expression_chain(&["x + 1 == 1", "x == 2", "x == 3"]));
+}
+
+#[test]
+fn arithmetic_as_a_compared_value_after_two_arms_is_a_partial_chain_from_python_3_10() {
+    let source = expression_chain(&["x == 1", "x == 2", "x == LIMIT * 2"]);
+    for version in DISPATCH_VERSIONS {
+        assert!(knr001(version, &source).is_empty(), "{version:?}");
+        let result = fix_at(version, &source, true);
+        assert_eq!(result.fixed, 0, "{version:?}");
+        assert_eq!(result.source, source, "{version:?}");
+    }
+    let diagnostics = knr001(PythonVersion::PY310, &source);
+    let [diagnostic] = &diagnostics[..] else {
+        panic!("one diagnostic is expected on 3.10, got {diagnostics:?}");
+    };
+    assert_eq!(diagnostic.message, match_message("x"));
+    let fix = diagnostic.fix.as_ref().expect("a fix is expected");
+    assert_eq!(fix.applicability(), Applicability::Safe);
+    let result = fix_at(PythonVersion::PY310, &source, false);
+    assert_eq!(result.fixed, 1);
+    assert_eq!(
+        result.source,
+        text(
+            r#"
+match x:
+    case 1:
+        arm0()
+    case 2:
+        arm1()
+    case _:
+        if x == LIMIT * 2:
+            arm2()
+        else:
+            other()
+"#
+        )
+    );
 }
 
 // Arms that compare with `is`

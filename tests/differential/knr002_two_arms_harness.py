@@ -26,12 +26,14 @@ from knr002_harness import (
     _builtin_subclass_instances,
     _flatten,
     _samples,
+    compared_constants,
 )
 
 __all__ = [
     "CONFIG",
     "RULE",
     "arguments_for",
+    "chain_constants",
     "chain_instances",
     "values",
     "without_config",
@@ -100,12 +102,17 @@ def _base_values() -> SearchStrategy:
 
 def values(case: Case | None = None) -> SearchStrategy:
     """One input recipe: scalars, builtin subclasses, containers, ABC instances, `__class__`
-    overrides, instances of the fixture's classes; with `case`, also `chain_instances(case)`."""
+    overrides, instances of the fixture's classes; with `case`, also `chain_instances(case)` and
+    `chain_constants(case)`."""
     base = _base_values()
     if case is None:
         return base
     heavy = st.sampled_from(chain_instances(case))
-    return st.one_of(base, heavy, heavy, heavy)
+    constants = chain_constants(case)
+    if not constants:
+        return st.one_of(base, heavy, heavy, heavy)
+    compared = st.sampled_from(constants)
+    return st.one_of(base, heavy, heavy, heavy, compared, compared)
 
 
 @functools.cache
@@ -147,6 +154,13 @@ def chain_instances(case: Case) -> list[object]:
         for instance in _instances_of(cls):
             found.setdefault((type(instance), repr(instance)), instance)
     return list(found.values())
+
+
+@functools.cache
+def chain_constants(case: Case) -> list[object]:
+    """Inputs that reach a non-`isinstance` arm: the constants the case's function compares, and
+    an `EqualTo` of each (see `knr002_harness.compared_constants`)."""
+    return compared_constants(RULE, case)
 
 
 def arguments_for(case: Case) -> SearchStrategy[tuple]:
