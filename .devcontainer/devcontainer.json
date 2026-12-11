@@ -31,10 +31,14 @@
       "settings": {
         "rust-analyzer.check.command": "clippy",
         "rust-analyzer.cargo.targetDir": true,
+        // Fewer threads indexing the ~130 crates: slower first load, a lower memory peak.
+        "rust-analyzer.cachePriming.numThreads": 4,
+        "python.analysis.exclude": ["**/target", "**/.hypothesis", "**/__pycache__"],
         "python.defaultInterpreterPath": "/home/vscode/.local/bin/python",
         "[rust]": { "editor.formatOnSave": true },
         "[python]": { "editor.defaultFormatter": "charliermarsh.ruff" },
-        "files.watcherExclude": { "**/target/**": true }
+        "files.watcherExclude": { "**/target/**": true },
+        "search.exclude": { "**/target": true }
       }
     }
   }
