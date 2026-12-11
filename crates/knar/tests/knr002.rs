@@ -1149,3 +1149,117 @@ fn fix_with_unsafe_fixes_settles_the_mixed_file_the_same_way() {
     );
     assert_eq!(exit_code(&output), Some(0));
 }
+
+// Partial chains: the first arms are `isinstance` checks and a later one is not
+
+/// `Foo` is imported, so it may not be a class: the first two arms get an unsafe fix. The
+/// third arm compares `value`, so it goes under `case _:`. The `if` is at 5:5.
+const PARTIAL_UNSAFE_CHAIN: &str = "\
+from m import Foo
+
+
+def classify(value):
+    if isinstance(value, int):
+        return \"int\"
+    elif isinstance(value, Foo):
+        return \"foo\"
+    elif value is None:
+        return \"none\"
+";
+
+const PARTIAL_UNSAFE_CHAIN_FIXED: &str = "\
+from m import Foo
+
+
+def classify(value):
+    match value:
+        case int():
+            return \"int\"
+        case Foo():
+            return \"foo\"
+        case _:
+            if value is None:
+                return \"none\"
+";
+
+#[test]
+fn fix_alone_leaves_a_partial_chain_whose_prefix_names_an_imported_class() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_UNSAFE_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--fix", "--target-version", "py310"]);
+
+    assert_eq!(read(tmp.path(), "a.py"), PARTIAL_UNSAFE_CHAIN);
+    let out = stdout(&output);
+    assert!(out.starts_with("a.py:5:5: KNR002 "), "stdout: {out}");
+    assert!(!out.contains("[*]"), "stdout: {out}");
+    assert!(
+        out.ends_with(&format!("Found 1 error.\n{NO_FIXES}")),
+        "stdout: {out}"
+    );
+    assert_eq!(exit_code(&output), Some(1), "stderr: {}", stderr(&output));
+}
+
+#[test]
+fn fix_with_unsafe_fixes_converts_the_prefix_and_nests_the_rest_under_case_underscore() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_UNSAFE_CHAIN);
+
+    let output = check_in(
+        tmp.path(),
+        &[
+            "a.py",
+            "--fix",
+            "--unsafe-fixes",
+            "--target-version",
+            "py310",
+        ],
+    );
+
+    assert_eq!(
+        read(tmp.path(), "a.py"),
+        PARTIAL_UNSAFE_CHAIN_FIXED,
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    assert_eq!(
+        stdout(&output),
+        "Found 1 error (1 fixed, 0 remaining).\n",
+        "stderr: {}",
+        stderr(&output)
+    );
+    assert_eq!(exit_code(&output), Some(0));
+    assert_compiles(tmp.path(), "a.py");
+}
+
+#[test]
+fn a_second_fix_with_unsafe_fixes_of_a_partial_chain_changes_nothing() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_UNSAFE_CHAIN);
+    let args = [
+        "a.py",
+        "--fix",
+        "--unsafe-fixes",
+        "--target-version",
+        "py310",
+    ];
+    check_in(tmp.path(), &args);
+    let after_first = read(tmp.path(), "a.py");
+    assert_eq!(after_first, PARTIAL_UNSAFE_CHAIN_FIXED);
+
+    let second = check_in(tmp.path(), &args);
+
+    assert_clean(&second);
+    assert_eq!(read(tmp.path(), "a.py"), after_first);
+}
+
+#[test]
+fn a_partial_chain_is_not_reported_below_python_3_10() {
+    let tmp = tempfile::tempdir().expect("a temporary directory is created");
+    write(tmp.path(), "a.py", PARTIAL_UNSAFE_CHAIN);
+
+    let output = check_in(tmp.path(), &["a.py", "--target-version", "py39"]);
+
+    assert_clean(&output);
+}

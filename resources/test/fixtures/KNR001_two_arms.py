@@ -144,6 +144,18 @@ def two_chains_in_one_function(left, right):
         return "right other"
 
 
+# Reported, safe fix: partial chains of two arms. The first arm fits and the second does not:
+# one `case` besides `case _:`, which holds the second arm as an `if`.
+
+
+def partial_two_arms_whose_subject_changes(left, right):
+    # expect: KNR001
+    if left == 1:
+        return "left"
+    elif right == 2:
+        return "right"
+
+
 # Not reported.
 
 
@@ -167,14 +179,6 @@ def two_arms_with_not_equal(status):
         return "not one"
     else:
         return "one"
-
-
-def two_arms_whose_subject_changes(left, right):
-    # ok: the subject changes between arms
-    if left == 1:
-        return "left"
-    elif right == 2:
-        return "right"
 
 
 def two_arms_mixing_isinstance_and_comparison(status):

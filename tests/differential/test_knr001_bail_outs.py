@@ -49,7 +49,6 @@ class OnlyEqualsMinusTwoAndAHalf(int):
 # missing from the list need a subject whose `__eq__` the recipes cannot express: the arms before
 # the compared value would catch every eq_int / eq_str (see the witness classes above).
 FOUND_BY_HYPOTHESIS = [
-    "bare_name_value_in_the_last_arm",
     "equals_singletons",
     "equals_none_flipped",
     "singletons_in_membership",
@@ -59,14 +58,12 @@ FOUND_BY_HYPOTHESIS = [
 # (function, one input on which the naive `match` differs from the chain, built lazily because the
 # recipes come from the harness).
 EXPLICIT_EXAMPLES = {
-    # `case OTHER:` captures every value, the chain answers None for 5.
-    "bare_name_value_in_the_last_arm": lambda: (5,),
     # `1 == True`, but `case True:` is an identity test.
     "equals_singletons": lambda: (1,),
     # `status == None` is answered by the str subclass, `case None:` never asks it.
     "equals_none_flipped": lambda: (eq_str("x", "always", True),),
-    # Only `x == True` holds; the arms `== 1` and `== 2` before it do not.
-    "equals_true_in_the_last_arm": lambda: (OnlyEqualsTrue(),),
+    # Only `x == True` holds; the arm `== 1` before it does not.
+    "equals_true_in_the_second_arm": lambda: (OnlyEqualsTrue(),),
     # `0 in {3, False}` by equality, `case 3 | False:` compares `0 is False`.
     "singletons_in_membership": lambda: (0,),
     # An unhashable subject raises in `in {1, 2}`, `case 1 | 2:` only compares.

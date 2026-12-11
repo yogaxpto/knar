@@ -393,14 +393,14 @@ def equals_none_flipped(status):
         return "two"
 
 
-def equals_true_in_the_last_arm(status):
+def equals_true_in_the_second_arm(status):
     # expect: KNR001
     if status == 1:
         return "one"
-    elif status == 2:
-        return "two"
     elif status == True:
         return "true"
+    elif status == 3:
+        return "three"
 
 
 def singletons_in_membership(status):
@@ -641,16 +641,6 @@ def bare_name_value_in_the_first_arm(status):
         return "three"
 
 
-def bare_name_value_in_the_last_arm(status):
-    # ok: `case OTHER:` would be a capture pattern
-    if status == 1:
-        return "one"
-    elif status == 2:
-        return "two"
-    elif status == OTHER:
-        return "other"
-
-
 def bare_name_in_membership(status):
     # ok: a bare name inside the collection
     if status in (1, LIMIT):
@@ -741,14 +731,16 @@ def mixed_not_in(status):
         return "four"
 
 
-def mixed_is_not(status):
-    # ok: `is not` is not supported
+def unsupported_second_arm_of_four(status):
+    # ok: only one arm fits before the first that does not, so no `case` besides `case _:`
     if status == 1:
         return "one"
-    elif status == 2:
-        return "two"
-    elif status is not None:
-        return "something"
+    elif status == LIMIT:
+        return "limit"
+    elif status == 3:
+        return "three"
+    elif status == 4:
+        return "four"
 
 
 def mixed_less_than(status):
@@ -1190,6 +1182,553 @@ def parenthesised_dotted_values(status):
             return "other"
 
 
+# Reported, safe fix: partial chains. The first arms fit; they become `case` arms and the rest of the
+# chain, from the first arm that does not fit, goes verbatim under `case _:`.
+
+
+def partial_equals_true_in_the_last_arm(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == True:
+                return "true"
+
+
+def partial_equals_true_then_else(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == True:
+                return "true"
+            else:
+                return "other"
+
+
+def partial_equals_false_in_a_later_arm(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case 3:
+            return "three"
+        case _:
+            if status == False:
+                return "false"
+            else:
+                return "other"
+
+
+def partial_equals_none_flipped(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if None == status:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_none_in_a_tuple_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in (3, None):
+                return "three or none"
+            else:
+                return "other"
+
+
+def partial_true_in_a_list_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in [3, True]:
+                return "three or true"
+            else:
+                return "other"
+
+
+def partial_set_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in {3, 4}:
+                return "set"
+            else:
+                return "other"
+
+
+def partial_float_in_a_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in (3, 4.5):
+                return "three or four and a half"
+            else:
+                return "other"
+
+
+def partial_complex_in_a_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in [3, 4j]:
+                return "three or four i"
+            else:
+                return "other"
+
+
+def partial_flipped_float_comparison(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if 1.5 == status:
+                return "one and a half"
+            else:
+                return "other"
+
+
+def partial_flipped_complex_comparison(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if 2j == status:
+                return "two i"
+            else:
+                return "other"
+
+
+def partial_bare_name_value_in_the_last_arm(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == OTHER:
+                return "other"
+
+
+def partial_bare_name_value_then_elif_and_else(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == LIMIT:
+                return "limit"
+            elif status == 4:
+                return "four"
+            else:
+                return "other"
+
+
+def partial_bare_name_value_flipped(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if LIMIT == status:
+                return "limit"
+            else:
+                return "other"
+
+
+def partial_bare_name_inside_a_membership(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status in (3, LIMIT):
+                return "three or limit"
+            else:
+                return "other"
+
+
+def partial_is_not_in_the_last_arm(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status is not None:
+                return "something"
+
+
+def partial_not_equal(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status != 3:
+                return "not three"
+            else:
+                return "three"
+
+
+def partial_different_subject(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if OTHER == 20:
+                return "other is twenty"
+            else:
+                return "other"
+
+
+def partial_call_value(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == get():
+                return "get"
+            else:
+                return "other"
+
+
+def partial_walrus_value(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == (value := 3):
+                return "three"
+            else:
+                return "other"
+
+
+def partial_isinstance(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if isinstance(status, str):
+                return "str"
+            else:
+                return "other"
+
+
+def partial_and(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == 3 and OTHER == 20:
+                return "three"
+            else:
+                return "other"
+
+
+def partial_after_or_in_and_is_arms(status):
+    # expect: KNR001
+    match status:
+        case 1 | 2:
+            return "low"
+        case 3 | 4:
+            return "middle"
+        case None:
+            return "none"
+        case _:
+            if status == LIMIT:
+                return "limit"
+            else:
+                return "other"
+
+
+def partial_remainder_with_elif_and_else(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == True:
+                return "true"
+            elif status == 4:
+                return "four"
+            elif status in (5, 6):
+                return "five or six"
+            else:
+                return "other"
+
+
+def partial_remainder_without_else(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if status == True:
+                return "true"
+            elif status == 4:
+                return "four"
+
+
+def partial_comment_in_a_remainder_header(status):
+    # expect: KNR001
+    match status:
+        case 1:
+            return "one"
+        case 2:
+            return "two"
+        case _:
+            if (  # why not
+                status == True
+            ):
+                return "true"
+            else:
+                return "other"
+
+
+def partial_comments_in_the_remainder(status):
+    # expect: KNR001
+    match status:
+        case 1:  # one
+            return "one"
+        case 2:  # two
+            return "two"
+        case _:
+            if status == True:  # true
+                # inside the remainder
+                value = "true"
+
+                return value
+            # before the else
+            else:  # anything else
+                return "other"
+
+
+def partial_attribute_subject(obj):
+    # expect: KNR001
+    match obj.kind:
+        case "a":
+            return "first"
+        case "b":
+            return "second"
+        case _:
+            if obj.kind == LIMIT:
+                return "limit"
+            else:
+                return "other"
+
+
+def partial_chain_inside_a_for(items):
+    results = []
+    for status in items:
+        # expect: KNR001
+        match status:
+            case 1:
+                results.append("one")
+            case 2:
+                results.append("two")
+            case _:
+                if status == True:
+                    results.append("true")
+                else:
+                    results.append("other")
+    return results
+
+
+# Reported, display-only fix or no fix: partial chains whose prefix repeats a value, or whose text
+# the fix cannot move safely.
+
+
+def partial_duplicate_in_the_prefix(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif status == 2:
+        return "two"
+    elif status == 1:
+        return "never"
+    elif status == LIMIT:
+        return "limit"
+    else:
+        return "other"
+
+
+def partial_duplicate_in_the_remainder(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif status == 2:
+        return "two"
+    elif status == None:
+        return "none"
+    elif status in (3, 1):
+        return "never"
+    else:
+        return "other"
+
+
+def partial_duplicate_inside_a_prefix_membership(status):
+    # expect: KNR001
+    if status in (1, 2):
+        return "low"
+    elif status == 3:
+        return "three"
+    elif status in (4, 2):
+        return "never"
+    elif status == True:
+        return "true"
+
+
+def partial_line_continuation_in_the_prefix(status):
+    # expect: KNR001
+    if status == 1:
+        total = 1 + \
+            2
+        return total
+    elif status == 2:
+        return "two"
+    elif status == LIMIT:
+        return "limit"
+    else:
+        return "other"
+
+
+def partial_line_continuation_in_the_remainder(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif status == 2:
+        return "two"
+    elif status == LIMIT:
+        total = 1 + \
+            2
+        return total
+    else:
+        return "other"
+
+
+def partial_body_on_the_header_line_in_the_remainder(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif status == 2:
+        return "two"
+    elif status == LIMIT: return "limit"
+    else: return "other"
+
+
+def partial_multi_line_string_in_the_remainder(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif status == 2:
+        return "two"
+    elif status == LIMIT:
+        text = """first
+        second"""
+        return text
+    else:
+        return "other"
+
+
+def partial_multi_line_string_in_the_prefix(status):
+    # expect: KNR001
+    if status == 1:
+        text = """first
+        second"""
+        return text
+    elif status == 2:
+        return "two"
+    elif status == LIMIT:
+        return "limit"
+    else:
+        return "other"
+
+
+def partial_comment_in_a_prefix_header(status):
+    # expect: KNR001
+    if status == 1:
+        return "one"
+    elif (  # why two
+        status == 2
+    ):
+        return "two"
+    elif status == LIMIT:
+        return "limit"
+    else:
+        return "other"
+
+
 # Reported, safe fix: indentation made of tabs, or of a tab followed by spaces.
 
 
@@ -1265,11 +1804,11 @@ def isinstance_then_equality(status):
         return "b"
 
 
-def isinstance_arms_then_is_none(status):
-    # ok: mixes isinstance and comparison arms
+def isinstance_arms_around_is_none(status):
+    # ok: an `is None` arm between two isinstance arms, so neither rule has a prefix of two arms
     if isinstance(status, int):
         return "int"
-    elif isinstance(status, str):
-        return "str"
     elif status is None:
         return "none"
+    elif isinstance(status, str):
+        return "str"

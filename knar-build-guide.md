@@ -195,7 +195,7 @@ Ship **KNR001 + KNR002** in v0.1. Everything else comes later.
 
 This is the heart of the project. Get it right and document it on the rule page.
 
-**Trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and an optional `else`, where every condition fits a supported shape against the *same* subject.
+**Trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and an optional `else`, where every condition fits a supported shape against the *same* subject. On 3.10+ a chain whose first `k` arms fit and whose arm `k + 1` does not is reported too, when `k >= 1` and `k + 1 >= min-branches` (the `case _:` that holds the rest counts as an arm): see bail-out 8.
 
 **Supported condition shapes**
 
@@ -209,16 +209,16 @@ This is the heart of the project. Get it right and document it on the rule page.
 | `isinstance(x, int)` | `case int():` | KNR002. Tuple of types → `case int() \| str():`. |
 | `else:` | `case _:` | |
 
-**Bail out (no fix, or don't report) when:**
-1. **Target version < 3.8** (no report). Read `target-version` from config, falling back to `requires-python`. On 3.8 and 3.9 KNR001 does not write a `match`: it reports the chain with an Unsafe dict-dispatch fix (see `docs/rules/KNR001.md`), and bails out of the chains the dispatch cannot express (arms of more than one statement or of mixed kinds, return chains without a returning else, chains Ruff's SIM116 reports left to it, `lambda`-scope hazards, keys equal as dict keys, comments). KNR002 stays at 3.10.
+**Bail out (no fix, or don't report) when:** (each of 2 to 6 and 8 ends the *prefix* of a partial chain instead of silencing the chain, when one qualifies; see 8)
+1. **Target version < 3.8** (no report). Read `target-version` from config, falling back to `requires-python`. On 3.8 and 3.9 KNR001 does not write a `match`: it reports the chain with an Unsafe dict-dispatch fix (see `docs/rules/KNR001.md`), and bails out of the chains the dispatch cannot express (arms of more than one statement or of mixed kinds, return chains without a returning else, chains Ruff's SIM116 reports left to it, `lambda`-scope hazards, keys equal as dict keys, comments). KNR002 stays at 3.10. There is no partial conversion below 3.10, and the dict dispatch is all or nothing.
 2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ.
 3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip, but only for int, str and bytes literals; a float, complex or dotted name on the left gets no safe fix. Anything else, bail).
 4. **The compared value is a bare name** (`x == LIMIT`). `case LIMIT:` is a *capture pattern* and would always match. This is the most dangerous trap. Only literals and dotted names are allowed.
-5. **`x == True` / `x == False` / `x == None`.** Converting to `case True:` changes `==` to `is` (`1 == True`, but `1` does not match `case True:`). Report without a fix.
+5. **`x == True` / `x == False` / `x == None`.** Converting to `case True:` changes `==` to `is` (`1 == True`, but `1` does not match `case True:`). Report without a fix (a late arm of this kind ends a prefix instead, see 8).
 6. **Walrus or other side effects** in any condition.
 7. **Comments** sit between the `if`/`elif` keywords and their colons (they would be lost). Comments *inside* bodies are fine, because bodies are sliced verbatim.
-8. **The chain mixes supported and unsupported conditions.** v1 is all or nothing. Later you can convert the supported prefix and nest the rest under `case _:`.
-9. **Duplicate literals** across branches: the chain silently picks the first, and `match` does too, but flag it because it's almost certainly a bug.
+8. **The chain mixes supported and unsupported conditions: convert the supported prefix and nest the rest under `case _:`.** Always on, no option, same codes and messages. The fix is a `case` per prefix arm, then `case _:` holding the rest of the chain verbatim (the `elif` of arm `k + 1` becomes an `if`), indented two levels deeper than the original `if`. It is equivalent because the prefix patterns run first, in order, as the prefix conditions did, and the remainder conditions are the original text, evaluated only when no prefix arm matched; every equivalence condition applies to the prefix only. Applicability is the prefix's verdict: a comment in a prefix header or a multi-line string anywhere gives no fix, a duplicate value (see 9) or a continuation or header-line body anywhere gives display-only. Any arm the rule does not support ends the prefix, and so does an arm whose own shape would make the whole chain display-only or fix-less (`== True/False/None`, a singleton or float/complex item in `in`, a set, a float, complex or dotted literal on the left), so `x == 1 / x == 2 / x == True` gets a Safe fix with `if x == True:` under `case _:`. With no qualifying prefix the old behaviour holds. Details on `docs/rules/KNR001.md`.
+9. **Duplicate literals** across branches: the chain silently picks the first, and `match` does too, but flag it because it's almost certainly a bug. In a partial chain the check reads the whole chain: a value compared in the prefix and again in any remainder arm that is a supported comparison on the same subject (even one that would end a prefix, even after an unsupported arm) counts; a remainder arm that does not compare the subject (`y == 1`, `x == LIMIT`) never does.
 10. **`x in {set}`.** A set hashes the subject, so an unhashable or oddly hashed subject behaves differently from `case 1 | 2:`. Report with a display-only fix.
 11. **Float or complex items in an `in` collection.** Python compares `item == x`, and the `__eq__` of float and complex answers int subclasses itself, while `case` runs `x == item`. Report with a display-only fix.
 
@@ -247,7 +247,7 @@ match status:
         fail(status)
 ```
 
-**KNR002 trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and the `else`, where every condition is `isinstance(x, C)` on the *same* subject, with `C` a class name, a dotted name or a literal tuple of them (or an `or` of these), and an optional `else`. The fix is a `match` with `case C():` patterns. Its full conditions are on `docs/rules/KNR002.md`.
+**KNR002 trigger:** an `if` with at least `min-branches` (default 3) arms, counting `elif`s and the `else`, where every condition is `isinstance(x, C)` on the *same* subject, with `C` a class name, a dotted name or a literal tuple of them (or an `or` of these), and an optional `else`. The fix is a `match` with `case C():` patterns. On 3.10+ a chain whose first `k` arms fit and whose arm `k + 1` does not is converted as a partial chain (same rule as KNR001 bail-out 8, the applicability being the prefix's verdict; classes in the remainder don't matter). Its full conditions are on `docs/rules/KNR002.md`.
 
 **KNR002: bail out (don't report) when:**
 1. **Target version < 3.10.**
@@ -255,7 +255,7 @@ match status:
 3. **Subject is not a plain name or attribute chain**, or differs between branches.
 4. **`isinstance` is called another way:** an attribute (`builtins.isinstance`), keyword arguments, `*args`, or not exactly two arguments.
 5. **The second argument is not a class name or a non-empty tuple of them:** a call, a subscript, a starred item, a nested tuple, the empty tuple, or a union (`int | str`).
-6. **`not` or `and` in a condition**, or `isinstance` arms mixed with KNR001 comparisons.
+6. **`not` or `and` in a condition**, or `isinstance` arms mixed with KNR001 comparisons in a way no prefix covers. Such an arm ends the prefix: `isinstance` arms then a comparison are a KNR002 partial chain, comparisons then an `isinstance` arm are a KNR001 partial chain, and a chain that starts with one arm of the other kind, or whose prefix plus `case _:` is below `min-branches`, is reported by neither rule.
 
 **KNR002: report without a safe fix when:**
 7. **A class is not a safe name** (Unsafe, applied only by `--unsafe-fixes`). `case C():` raises `TypeError` when `C` is not a class, and `isinstance` also accepts a tuple, a union or a `typing` alias (`NUMBERS = (int, float)`), so only two kinds are proven: a builtin type name not bound in the module, and a class bound once at module scope with no decorator and no keywords. Imported and dotted names, constants, aliases, any class after the first item of a tuple (the chain looks up every item, `case A() | B():` stops early), and every name in a module with a star import are unsafe.
@@ -368,7 +368,7 @@ Only real comments count, never text inside a string. Syntax errors are never su
 4. **Differential (behaviour) tests**: the most important layer.
    - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
-   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies.
+   - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies. Partial chains (the `partial_*` cases of each fixture) have their own checks in `test_knr001_partial.py` and `test_knr002_partial.py`, with `partial_harness.py` reading each case's fix shape: the prefix becomes `case` arms, the rest stays verbatim under `case _:`, and the fixed function behaves the same on inputs that reach the remainder arms.
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
    - The timings are scripted: `uv run scripts/bench.py` fetches the corpora pinned in `tests/bench/corpus.toml` (CPython `Lib/`, and Django at the same commit as `tests/e2e/corpus.toml`) into `$KNAR_BENCH_CACHE` (default `~/.cache/knar-bench`) and times, with `hyperfine` (2 warm-ups, at least 10 runs), `knar check --output-format json` from the release build against two baselines: Ruff `0.17.6` with the closest rules (`--select SIM114,SIM116,PLR1714 --no-cache`) as the speed reference, and knar built from `--baseline-ref` (default `origin/main`; the previous release tag once one exists) exported with `git archive` into the cache (no git worktree) as the regression guard.
@@ -451,7 +451,7 @@ manifest-path = "crates/knar/Cargo.toml"
 
 **M4: Structural patterns (v0.3+)**
 - [ ] KNR004 sequence patterns, KNR005 mapping patterns (unsafe fixes).
-- [ ] Partial-chain conversion (supported prefix plus `case _:` remainder).
+- [x] Partial-chain conversion (supported prefix plus `case _:` remainder).
 - [ ] KNR101 early-return guards.
 
 **Later**

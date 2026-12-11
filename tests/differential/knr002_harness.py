@@ -33,7 +33,9 @@ __all__ = [
     "Outcome",
     "arguments_for",
     "case_for",
+    "chain_constants",
     "chain_instances",
+    "compared_constants",
     "diagnostic_lines",
     "expect_cases",
     "fix_lines",
@@ -387,12 +389,17 @@ def _base_values() -> SearchStrategy:
 
 def values(case: Case | None = None) -> SearchStrategy:
     """One input recipe: scalars, builtin subclasses, containers, ABC instances, `__class__`
-    overrides, fixture class instances; with `case`, also `chain_instances(case)`."""
+    overrides, fixture class instances; with `case`, also `chain_instances(case)` and
+    `chain_constants(case)`."""
     base = _base_values()
     if case is None:
         return base
     heavy = st.sampled_from(chain_instances(case))
-    return st.one_of(base, heavy, heavy, heavy)
+    constants = chain_constants(case)
+    if not constants:
+        return st.one_of(base, heavy, heavy, heavy)
+    compared = st.sampled_from(constants)
+    return st.one_of(base, heavy, heavy, heavy, compared, compared)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -481,6 +488,50 @@ def chain_instances(case: Case) -> list[object]:
         for instance in _instances_of(cls):
             found.setdefault((type(instance), repr(instance)), instance)
     return list(found.values())
+
+
+class EqualTo:
+    """An object that is not a `str` or an `int` and equals one constant: it gets past the
+    `isinstance` arms of a chain and reaches the `==` and `in` arm that compares the constant."""
+
+    def __init__(self, constant: object) -> None:
+        self.constant = constant
+
+    def __eq__(self, other: object) -> bool:
+        return bool(other == self.constant)
+
+    def __hash__(self) -> int:
+        return hash(self.constant)
+
+    def __repr__(self) -> str:
+        return f"EqualTo({self.constant!r})"
+
+
+def compared_constants(rule: shared.RuleFixture, case: Case) -> list[object]:
+    """Inputs that reach a non-`isinstance` arm of the case's function: every constant the
+    function compares with `==`, `is`, `in` (a collection's elements too), and, for each one but
+    `None`, an `EqualTo` of it. In source order, deduplicated."""
+    found: dict[tuple[str, str], object] = {}
+    for node in ast.walk(shared.functions(rule)[case.name]):
+        if not isinstance(node, ast.Compare):
+            continue
+        for operand in (node.left, *node.comparators):
+            collection = isinstance(operand, ast.Tuple | ast.List | ast.Set)
+            for element in operand.elts if collection else [operand]:
+                if not isinstance(element, ast.Constant):
+                    continue
+                recipes = [element.value]
+                if element.value is not None:
+                    recipes.append(EqualTo(element.value))
+                for recipe in recipes:
+                    found.setdefault((type(recipe).__name__, repr(recipe)), recipe)
+    return list(found.values())
+
+
+@functools.cache
+def chain_constants(case: Case) -> list[object]:
+    """`compared_constants` of the case in the KNR002 fixture."""
+    return compared_constants(RULE, case)
 
 
 def arguments_for(case: Case) -> SearchStrategy[tuple]:

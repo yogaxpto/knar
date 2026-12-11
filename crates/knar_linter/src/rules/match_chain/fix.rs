@@ -10,12 +10,14 @@
 use knar_python::ast::visitor::source_order::{
     SourceOrderVisitor, TraversalSignal, walk_f_string, walk_t_string,
 };
-use knar_python::ast::{AnyNodeRef, BytesLiteral, FString, Stmt, StmtIf, StringLiteral, TString};
+use knar_python::ast::{
+    AnyNodeRef, BytesLiteral, Expr, FString, Stmt, StmtIf, StringLiteral, TString,
+};
 use knar_python::source_file::find_newline;
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::CommentRanges;
 
-use super::Arm;
+use super::{Arm, conditions};
 
 /// The indent unit of a chain whose first body is on its header line, and so shows none.
 const DEFAULT_UNIT: &str = "    ";
@@ -29,6 +31,13 @@ const TAB_STOP: usize = 8;
 /// feed in the indentation of a line of the chain, a line that does not start with the `if`'s
 /// indentation (a comment-only line apart), or tab-indented lines under a unit whose width is not
 /// a multiple of a tab stop.
+///
+/// When `arms` hold only the first arms of the chain (fewer than it has conditions), the `case`
+/// arms are followed by `case _:` at the same level, and under it the source of the rest of the
+/// chain from the `elif` of the first arm left out to the end of the statement, with that `elif`
+/// turned into `if` and every line indented two units more than the original `if`. Comments in the
+/// rest stay where they are; the same conditions as above, and no multi-line string in a condition
+/// of the rest, make the rewrite not exact.
 pub(crate) fn match_text(
     stmt: &StmtIf,
     subject: &str,
@@ -42,6 +51,20 @@ pub(crate) fn match_text(
     if bodies(stmt).any(|body| has_multi_line_string(body, source)) {
         return None;
     }
+    // With a prefix of the chain, the rest of it is kept as written, from its first `elif`.
+    let remainder = if arms.len() < conditions(stmt).len() {
+        let clauses = &stmt.elif_else_clauses[arms.len().checked_sub(1)?..];
+        if clauses
+            .iter()
+            .filter_map(|clause| clause.test.as_ref())
+            .any(|test| has_multi_line_string_in_expr(test, source))
+        {
+            return None;
+        }
+        Some(clauses.first()?.range.start())
+    } else {
+        None
+    };
     if arms
         .iter()
         .flat_map(|arm| &arm.patterns)
@@ -66,7 +89,7 @@ pub(crate) fn match_text(
     for (index, arm) in arms.iter().enumerate() {
         let end = arms
             .get(index + 1)
-            .map_or(stmt.end(), |next| next.header.start());
+            .map_or(remainder.unwrap_or(stmt.end()), |next| next.header.start());
         let segment = &source[TextRange::new(arm.header.end(), end)];
         text.push_str("case ");
         if arm.patterns.is_empty() {
@@ -87,6 +110,18 @@ pub(crate) fn match_text(
         text.push(':');
         reindent(segment, if_indent, unit, &mut text)?;
     }
+    if let Some(remainder) = remainder {
+        // `case _:` holds the rest of the chain, one level deeper than the other cases: its `elif`
+        // becomes the `if`, and its lines get two units.
+        let double_unit = format!("{unit}{unit}");
+        let rest = &source[TextRange::new(remainder, stmt.end())];
+        let rest = format!("if{}", rest.strip_prefix("elif")?);
+        text.push_str("case _:");
+        text.push_str(newline);
+        text.push_str(if_indent);
+        text.push_str(&double_unit);
+        reindent(&rest, if_indent, &double_unit, &mut text)?;
+    }
     Some(text)
 }
 
@@ -103,6 +138,16 @@ pub(super) fn has_multi_line_string(body: &[Stmt], source: &str) -> bool {
         found: false,
     };
     scan.visit_body(body);
+    scan.found
+}
+
+/// Whether a string, bytes, f-string or t-string literal part in `expr` spans lines.
+pub(super) fn has_multi_line_string_in_expr(expr: &Expr, source: &str) -> bool {
+    let mut scan = MultiLineStrings {
+        source,
+        found: false,
+    };
+    scan.visit_expr(expr);
     scan.found
 }
 

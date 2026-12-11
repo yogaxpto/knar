@@ -5,7 +5,9 @@
 //! A rule decides which conditions it accepts and what `case` pattern each comparison becomes
 //! (a [`CasePattern`] per comparison). [`arms`] then finds the header and body of every arm and the
 //! first text problem that makes the rewrite inexact ([`TextBailOut`]), and [`match_fix`] builds
-//! the one edit that replaces the statement with a `match` (see [`fix`] for the text itself).
+//! the one edit that replaces the statement with a `match` (see [`fix`] for the text itself). A
+//! chain whose first arms fit and a later one does not is converted in part: `case` arms for the
+//! prefix, then `case _:` holding the rest of the chain as an `if`/`elif`/`else`.
 //! [`dispatch_fix`] builds the other rewrite, a dict dispatch for a target below Python 3.10 (see
 //! [`dispatch`]).
 //! What makes a chain equivalent to its `match` is the rule's business, not this module's: it
@@ -18,6 +20,8 @@ use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
 
 mod dispatch;
 mod fix;
+#[cfg(test)]
+mod tests;
 
 pub(crate) use dispatch::{Dispatch, DispatchArm, dispatch_fix};
 pub(crate) use fix::{bodies, match_text};
@@ -115,14 +119,25 @@ pub(crate) fn dotted_text(expr: &Expr) -> Option<String> {
 
 /// Assembles the arms of the chain headed by `stmt`, given one pattern list per `if`/`elif`
 /// condition in source order (the `else` arm gets none), and the first text bail-out found.
-/// `None` when a header cannot be found, a body is empty, or `patterns` holds fewer lists than the
-/// chain has conditions.
+///
+/// With fewer pattern lists than the chain has conditions, only that prefix of the chain becomes
+/// `case` arms and the rest stays an `if`/`elif`/`else` (see [`match_text`]): the result holds the
+/// arms of the prefix only. A comment in a header is a bail-out only in the prefix, because the
+/// header of the rest is kept; the checks on bodies (multi-line strings, line continuations, a body
+/// on the header line) cover every clause, and the conditions of the rest too.
+///
+/// `None` when a header cannot be found, a body is empty, or `patterns` is empty.
 pub(crate) fn arms(
     stmt: &StmtIf,
     patterns: Vec<Vec<CasePattern>>,
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<(Vec<Arm>, Option<TextBailOut>)> {
+    let prefix_len = if patterns.len() < conditions(stmt).len() {
+        patterns.len()
+    } else {
+        usize::MAX
+    };
     let mut patterns = patterns.into_iter();
 
     let first_arm = (stmt.range.start(), Some(&*stmt.test), &stmt.body[..]);
@@ -136,12 +151,14 @@ pub(crate) fn arms(
     let mut multi_line_string = false;
     let mut line_continuation = false;
     let mut body_on_header = false;
-    for (keyword_start, test, body) in std::iter::once(first_arm).chain(later_arms) {
+    for (index, (keyword_start, test, body)) in
+        std::iter::once(first_arm).chain(later_arms).enumerate()
+    {
+        let in_prefix = index < prefix_len;
         let (header, colon_start) = header(keyword_start, test, source)?;
-        comment_in_header |= comment_ranges.intersects(TextRange::new(keyword_start, colon_start));
         let patterns = match test {
-            Some(_) => patterns.next()?,
-            None => Vec::new(),
+            Some(_) if in_prefix => patterns.next()?,
+            _ => Vec::new(),
         };
         multi_line_string |= fix::has_multi_line_string(body, source);
         let arm = Arm {
@@ -149,9 +166,24 @@ pub(crate) fn arms(
             patterns,
             body: TextRange::new(body.first()?.start(), body.last()?.end()),
         };
-        line_continuation |= fix::has_line_continuation(arm.body, source, comment_ranges);
+        if in_prefix {
+            comment_in_header |=
+                comment_ranges.intersects(TextRange::new(keyword_start, colon_start));
+            line_continuation |= fix::has_line_continuation(arm.body, source, comment_ranges);
+        } else {
+            if let Some(test) = test {
+                multi_line_string |= fix::has_multi_line_string_in_expr(test, source);
+            }
+            let kept = TextRange::new(arm.header.start(), arm.body.end());
+            line_continuation |= fix::has_line_continuation(kept, source, comment_ranges);
+        }
         body_on_header |= fix::body_on_header_line(&arm, source);
-        arms.push(arm);
+        if in_prefix {
+            arms.push(arm);
+        }
+    }
+    if arms.is_empty() {
+        return None;
     }
 
     let bail_out = if comment_in_header {
@@ -169,8 +201,9 @@ pub(crate) fn arms(
 }
 
 /// The fix that replaces `stmt` with the `match` on `subject` built from `arms`: one edit over the
-/// whole statement, with the given applicability. `None` when [`match_text`] finds the rewrite
-/// not exact.
+/// whole statement, with the given applicability. When `arms` hold only a prefix of the chain, the
+/// rest of it stays under a final `case _:`. `None` when [`match_text`] finds the rewrite not
+/// exact.
 pub(crate) fn match_fix(
     stmt: &StmtIf,
     subject: &str,

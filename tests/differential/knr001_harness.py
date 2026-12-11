@@ -157,6 +157,12 @@ def _literal(node: ast.expr) -> list[object]:
             return []
         color = original_module().Color
         return [EnumRef(value.name)] if isinstance(value, color) else []
+    if isinstance(node, ast.NamedExpr):
+        return _literal(node.value)
+    if isinstance(node, ast.Name):
+        # A module constant (`LIMIT`): the value a remainder arm of a partial chain compares.
+        value = vars(original_module()).get(node.id)
+        return [value] if type(value) in (int, float, str, bytes, bool) else []
     try:
         value = ast.literal_eval(node)
     except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
@@ -170,8 +176,9 @@ def chain_values(case: Case) -> list[object]:
     """Recipes for every literal compared in the case's chains, in source order, deduplicated.
 
     Negative numbers included, `True`/`False`/`None` included, a dotted name that resolves to a
-    member of the fixture's `Color` becomes an `EnumRef`. Bare names are not literals and are left
-    out.
+    member of the fixture's `Color` becomes an `EnumRef`. A bare name that is a module constant of
+    an int, float, str, bytes or bool (`LIMIT`) is resolved to its value, so an arm that compares
+    it (and that a `case` could not hold) is reached; the other bare names are left out.
     """
     return list(_chain_values(case))
 

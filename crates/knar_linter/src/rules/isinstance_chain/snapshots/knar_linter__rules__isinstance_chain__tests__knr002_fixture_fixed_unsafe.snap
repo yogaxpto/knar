@@ -739,7 +739,496 @@ def bracket_continuation_at_column_zero(value):
         return "other"
 
 
+# Reported, safe fix: partial chains. The first arms are `isinstance` checks on one subject and a
+# later arm is not: the fix converts the first arms and keeps the rest of the chain under `case _:`.
+# Every case is named `partial_*`.
+
+
+def partial_keyword_argument(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(value, classinfo=float):
+                return "float"
+
+
+def partial_one_argument(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(value):
+                return "one argument"
+
+
+def partial_three_arguments(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(value, float, bytes):
+                return "three arguments"
+
+
+def partial_union_in_the_last_arm(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case float():
+            return "float"
+        case _:
+            if isinstance(value, bytes | str):
+                return "bytes or str"
+
+
+def partial_negated_isinstance(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if not isinstance(value, float):
+                return "not float"
+
+
+def partial_isinstance_and_a_condition(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(value, float) and value:
+                return "non-zero float"
+
+
+def partial_isinstance_or_a_condition(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(value, float) or value:
+                return "float or truthy"
+
+
+def partial_truthiness_arm(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value:
+                return "truthy"
+
+
+def partial_subject_differs(value, other):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if isinstance(other, float):
+                return "other float"
+
+
+def partial_isinstance_then_is_none(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+
+
+def partial_isinstance_then_equality(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value == "a":
+                return "a"
+
+
+def partial_isinstance_then_membership(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value in ("a", "b"):
+                return "a or b"
+
+
+def partial_rest_with_an_else(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_long_prefix(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case float():
+            return "float"
+        case bytes():
+            return "bytes"
+        case list():
+            return "list"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_tuples_and_ors_in_the_prefix(value):
+    # expect: KNR002
+    match value:
+        case int() | float():
+            return "number"
+        case str() | bytes():
+            return "text"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_isinstance_arms_in_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+            elif isinstance(value, float):
+                return "float"
+            elif isinstance(value, bytes):
+                return "bytes"
+            else:
+                return "other"
+
+
+def partial_unsafe_class_in_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+            elif isinstance(value, Number):
+                return "number"
+            elif isinstance(value, numbers.Number):
+                return "dotted number"
+            else:
+                return "other"
+
+
+def partial_shadowed_builtin_in_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+            elif isinstance(value, frozenset):
+                return "frozenset"
+
+
+def partial_attribute_subject(obj):
+    # expect: KNR002
+    match obj.kind:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if obj.kind is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_safe_classes(value):
+    # expect: KNR002
+    match value:
+        case Circle():
+            return "circle"
+        case Shape():
+            return "shape"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_comments_in_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():  # int
+            # inside the first body
+            return "int"
+        # between the arms
+        case str():  # str
+            return "str"
+        # before the rest
+        case _:
+            if value is None:  # why none
+                # inside the rest
+                return "none"  # after its last statement
+            else:  # anything else
+                return "other"
+
+
+def partial_comment_inside_a_header_of_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if (  # why none
+                value is None
+            ):
+                return "none"
+            else:
+                return "other"
+
+
+def partial_body_with_a_nested_loop_in_the_rest(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                total = 0
+                for index in range(3):
+                    total += index
+                return total
+            else:
+                return "other"
+
+
+def partial_tab_indented_chain(value):
+	# expect: KNR002
+	match value:
+		case int():
+			return "int"
+		case str():
+			return "str"
+		case _:
+			if value is None:
+				return "none"
+			else:
+				return "other"
+
+
+# Reported, unsafe fix: partial chains whose first arms name a class that may not be one.
+
+
+def partial_dotted_name_in_the_prefix(value):
+    # expect: KNR002
+    match value:
+        case numbers.Number():
+            return "number"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+
+
+def partial_imported_name_in_the_prefix(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case Number():
+            return "number"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+def partial_shadowed_builtin_in_the_prefix(value):
+    # expect: KNR002
+    match value:
+        case int():
+            return "int"
+        case frozenset():
+            return "frozenset"
+        case _:
+            if not isinstance(value, float):
+                return "not float"
+
+
+def partial_safe_class_second_in_a_tuple(value):
+    # expect: KNR002
+    match value:
+        case int() | Shape():
+            return "int or shape"
+        case str():
+            return "str"
+        case _:
+            if value is None:
+                return "none"
+            else:
+                return "other"
+
+
+# Reported, display-only fix: partial chains whose text moves a body on a header line or a line
+# continuation.
+
+
+def partial_body_on_a_header_line_of_the_prefix(value):
+    # expect: KNR002
+    if isinstance(value, int): return "int"
+    elif isinstance(value, str): return "str"
+    elif value is None:
+        return "none"
+    else:
+        return "other"
+
+
+def partial_body_on_a_header_line_of_the_rest(value):
+    # expect: KNR002
+    if isinstance(value, int):
+        return "int"
+    elif isinstance(value, str):
+        return "str"
+    elif value is None: return "none"
+    else:
+        return "other"
+
+
+def partial_line_continuation_body_in_the_rest(value):
+    # expect: KNR002
+    if isinstance(value, int):
+        return "int"
+    elif isinstance(value, str):
+        return "str"
+    elif value is None:
+        total = 1 + \
+            2
+        return f"none {total}"
+    else:
+        return "other"
+
+
+# Reported, no fix: partial chains whose rewrite cannot be written exactly.
+
+
+def partial_comment_in_a_header_of_the_prefix(value):
+    # expect: KNR002
+    if isinstance(value, int):
+        return "int"
+    elif (  # why str
+        isinstance(value, str)
+    ):
+        return "str"
+    elif value is None:
+        return "none"
+    else:
+        return "other"
+
+
+def partial_multi_line_string_in_a_body_of_the_prefix(value):
+    # expect: KNR002
+    if isinstance(value, int):
+        text = """first
+        second"""
+        return text
+    elif isinstance(value, str):
+        return "str"
+    elif value is None:
+        return "none"
+    else:
+        return "other"
+
+
+def partial_multi_line_string_in_a_body_of_the_rest(value):
+    # expect: KNR002
+    if isinstance(value, int):
+        return "int"
+    elif isinstance(value, str):
+        return "str"
+    elif value is None:
+        text = """first
+        second"""
+        return text
+    else:
+        return "other"
+
+
 # Not reported: too short.
+
+
+def prefix_of_one_arm(value):
+    # ok: a prefix of one arm and the rest make two arms
+    if isinstance(value, int):
+        return "int"
+    elif value is None:
+        return "none"
+    else:
+        return "other"
 
 
 def single_if(value):
@@ -767,16 +1256,6 @@ def if_and_else(value):
 # Not reported: `isinstance` called another way.
 
 
-def keyword_argument(value):
-    # ok: a keyword argument
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, str):
-        return "str"
-    elif isinstance(value, classinfo=float):
-        return "float"
-
-
 def starred_arguments(value):
     # ok: a starred argument
     if isinstance(value, int):
@@ -795,26 +1274,6 @@ def starred_class_argument(value):
         return "str"
     elif isinstance(value, float):
         return "float"
-
-
-def one_argument(value):
-    # ok: one argument
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, str):
-        return "str"
-    elif isinstance(value):
-        return "one argument"
-
-
-def three_arguments(value):
-    # ok: three arguments
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, str):
-        return "str"
-    elif isinstance(value, float, bytes):
-        return "three arguments"
 
 
 def builtins_isinstance(value):
@@ -973,16 +1432,6 @@ def union_as_the_class(value):
         return "list"
 
 
-def union_in_the_last_arm(value):
-    # ok: `int | str` is not a class pattern
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, float):
-        return "float"
-    elif isinstance(value, bytes | str):
-        return "bytes or str"
-
-
 # Not reported: other conditions.
 
 
@@ -994,16 +1443,6 @@ def negated_isinstance(value):
         return "str"
     elif isinstance(value, float):
         return "float"
-
-
-def negated_isinstance_in_the_last_arm(value):
-    # ok: `not` has no class pattern
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, str):
-        return "str"
-    elif not isinstance(value, float):
-        return "not float"
 
 
 def isinstance_and_a_condition(value):
@@ -1057,16 +1496,6 @@ def equality_then_isinstance(value):
         return "int"
     elif isinstance(value, str):
         return "str"
-
-
-def isinstance_then_is_none(value):
-    # ok: mixes isinstance and comparison arms
-    if isinstance(value, int):
-        return "int"
-    elif isinstance(value, str):
-        return "str"
-    elif value is None:
-        return "none"
 
 
 def isinstance_then_membership(value):
