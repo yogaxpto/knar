@@ -176,8 +176,8 @@ Code prefix: **`KNR`**. Group by hundreds as the project grows.
 
 | Code | Name | Fix | Summary |
 |---|---|---|---|
-| KNR001 | `if-chain-to-match` | Safe* on 3.10+, Unsafe on 3.8/3.9 | `if`/`elif` chain comparing one subject with `==` to literals → `match`; on 3.8/3.9 → dict dispatch (`{...}.get(x, lambda: ...)()`) |
-| KNR002 | `isinstance-chain-to-match` | Safe* | Chain of `isinstance(x, T)` → `case T():` class patterns |
+| KNR001 | `if-chain-to-match` | Safe* on 3.10+ (Unsafe for an attribute subject, except `M.a`), Unsafe on 3.8/3.9 | `if`/`elif` chain comparing one subject with `==` to literals → `match`; on 3.8/3.9 → dict dispatch (`{...}.get(x, lambda: ...)()`) |
+| KNR002 | `isinstance-chain-to-match` | Safe* (Unsafe for an attribute subject, except `M.a`, or a class that is not a safe name) | Chain of `isinstance(x, T)` → `case T():` class patterns |
 | KNR003 | `membership-chain-to-match` | Safe* | `x in (1, 2)` branches → `case 1 \| 2:` (folded into KNR001 output) |
 | KNR004 | `len-index-chain-to-match` | Unsafe | `len(x) == 2 and x[0] == "a"` → sequence patterns |
 | KNR005 | `mapping-check-to-match` | Unsafe | `"type" in d and d["type"] == "x"` → mapping patterns |
@@ -185,7 +185,7 @@ Code prefix: **`KNR`**. Group by hundreds as the project grows.
 | KNR102 | `duplicate-case-pattern` | None | Two `case` clauses with an identical pattern |
 | KNR103 | `match-missing-default` | None | `match` with no `case _:` and no exhaustive structure (opt-in) |
 
-\*Safe only when every condition in §6 holds; otherwise reported with `DisplayOnly`.
+\*Safe only when every condition in §6 holds and the assumption of [What Safe means](#what-safe-means) is accepted; an attribute subject other than the `M.a` of that section gets Unsafe, and a chain that fails a condition is reported with `DisplayOnly`.
 
 Ship **KNR001 + KNR002** in v0.1. Everything else comes later.
 
@@ -211,7 +211,7 @@ This is the heart of the project. Get it right and document it on the rule page.
 
 **Bail out (no fix, or don't report) when:** (each of 2 to 6 and 8 ends the *prefix* of a partial chain instead of silencing the chain, when one qualifies; see 8)
 1. **Target version < 3.8** (no report). Read `target-version` from config, falling back to `requires-python`. On 3.8 and 3.9 KNR001 does not write a `match`: it reports the chain with an Unsafe dict-dispatch fix (see `docs/rules/KNR001.md`), and bails out of the chains the dispatch cannot express (arms of more than one statement or of mixed kinds, return chains without a returning else, chains Ruff's SIM116 reports left to it, `lambda`-scope hazards, keys equal as dict keys, comments). KNR002 stays at 3.10. There is no partial conversion below 3.10, and the dict dispatch is all or nothing.
-2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ.
+2. **Subject is not a plain name or attribute chain** (`x`, `self.kind`). A call like `get()` is evaluated once by `match` but once *per branch* by the chain, so the behaviour can differ. An attribute chain is reported, but its fix is **Unsafe** unless it is the one-attribute module subset of [What Safe means](#what-safe-means) (`sys.platform`): a property or descriptor can return a different value on each read, and `match` reads once where the chain reads once per arm.
 3. **Subjects differ** between branches, or the subject is on the right side in some branches and you can't normalise it (`1 == x` is fine to flip, but only for int, str and bytes literals; a float, complex or dotted name on the left gets no safe fix. Anything else, bail).
 4. **The compared value is a bare name** (`x == LIMIT`). `case LIMIT:` is a *capture pattern* and would always match. This is the most dangerous trap. Only literals and dotted names are allowed.
 5. **`x == True` / `x == False` / `x == None`.** Converting to `case True:` changes `==` to `is` (`1 == True`, but `1` does not match `case True:`). Report without a fix (a late arm of this kind ends a prefix instead, see 8).
@@ -252,16 +252,50 @@ match status:
 **KNR002: bail out (don't report) when:**
 1. **Target version < 3.10.**
 2. **Fewer than `min-branches` arms** (default 3; `[tool.knar.rules.isinstance-chain-to-match] min-branches`).
-3. **Subject is not a plain name or attribute chain**, or differs between branches.
+3. **Subject is not a plain name or attribute chain**, or differs between branches. An attribute subject gets an Unsafe fix for the reason given under KNR001 bail-out 2, unless it is the module subset of [What Safe means](#what-safe-means).
 4. **`isinstance` is called another way:** an attribute (`builtins.isinstance`), keyword arguments, `*args`, or not exactly two arguments.
 5. **The second argument is not a class name or a non-empty tuple of them:** a call, a subscript, a starred item, a nested tuple, the empty tuple, or a union (`int | str`).
 6. **`not` or `and` in a condition**, or `isinstance` arms mixed with KNR001 comparisons in a way no prefix covers. Such an arm ends the prefix: `isinstance` arms then a comparison are a KNR002 partial chain, comparisons then an `isinstance` arm are a KNR001 partial chain, and a chain that starts with one arm of the other kind, or whose prefix plus `case _:` is below `min-branches`, is reported by neither rule.
 
 **KNR002: report without a safe fix when:**
-7. **A class is not a safe name** (Unsafe, applied only by `--unsafe-fixes`). `case C():` raises `TypeError` when `C` is not a class, and `isinstance` also accepts a tuple, a union or a `typing` alias (`NUMBERS = (int, float)`), so only two kinds are proven: a builtin type name not bound in the module, and a class bound once at module scope with no decorator and no keywords. Imported and dotted names, constants, aliases, any class after the first item of a tuple (the chain looks up every item, `case A() | B():` stops early), and every name in a module with a star import are unsafe.
-8. **The module binds `isinstance`.** The chain calls that binding, `case` runs the built-in. Display-only, never applied.
-9. **A body on its header's line, or a backslash continuation in a body.** Display-only.
-10. **The rewrite cannot be built exactly:** a comment before a colon, a multi-line string in a body, a class written across lines, indentation that does not extend the `if`'s (tabs, form feeds). No fix.
+7. **The subject is an attribute chain** other than the module subset of [What Safe means](#what-safe-means). Unsafe, applied only by `--unsafe-fixes`. The same applies to a partial chain's prefix.
+8. **A class is not a safe name** (Unsafe, applied only by `--unsafe-fixes`). `case C():` raises `TypeError` when `C` is not a class, and `isinstance` also accepts a tuple, a union or a `typing` alias (`NUMBERS = (int, float)`), so only two kinds are accepted as safe: a builtin type name not bound in the module, and a class bound once at module scope with no decorator and no keywords. Imported and dotted names, constants, aliases, any class after the first item of a tuple (the chain looks up every item, `case A() | B():` stops early), and every name in a module with a star import are unsafe.
+9. **The module binds `isinstance`.** The chain calls that binding, `case` runs the built-in. Display-only, never applied.
+10. **A body on its header's line, or a backslash continuation in a body.** Display-only.
+11. **The rewrite cannot be built exactly:** a comment before a colon, a multi-line string in a body, a class written across lines, indentation that does not extend the `if`'s (tabs, form feeds). No fix.
+
+### What Safe means
+
+A Safe fix is applied by `--fix` with no flag, so its meaning is written down. No fix can be proved equivalent from the syntax alone, so knar does not claim that. A Safe fix keeps the code's behaviour **assuming the comparisons and `isinstance` checks of the chain do not rebind the subject**, through `global`, `nonlocal` or a frame's `f_locals` (which writes through from Python 3.13, PEP 667). The chain reads the subject once per arm, so it sees the new binding; `match` reads it once, so it does not:
+
+```python
+class Flip(int):
+    def __eq__(self, other):  # rebinds the subject, then answers "no"
+        global s
+        s = "second"
+        return False
+
+
+s = Flip(0)
+if s == "first":
+    result = "first"
+elif s == "second":  # reads `s` again: the chain picks "second"
+    result = "second"
+else:
+    result = "other"  # `match s:` reads `s` once: it picks "other"
+```
+
+Code that rebinds a variable in the middle of its own comparison is rare, and knar assumes it does not happen. That is the same kind of assumption Ruff makes when it calls a fix safe. This holds for a name subject at every scope: knar does not look for `global`, `nonlocal` or module-level subjects. The differential tests that show the difference are named after this contract (see §8).
+
+The same level of risk covers the one attribute shape that stays Safe: `M.a`, exactly one attribute on a name `M` that every binding in the module, at any scope, binds by a plain `import` statement (`import M`, `import M.sub`, `import X as M`, `import X.Y as M`). There is no star import, no `global M`, no `del M` and no other binding of `M` anywhere, so `M` is not a parameter or a local of the chain's function, and `from ... import M` does not count. A module attribute is a plain lookup in the module's `__dict__`. The risks accepted are these: a module `__getattr__` (PEP 562) runs on every read of a missing name, so a lazy loader or deprecation shim would run once per arm in the chain and once in the `match`; `import M` may bind an object that replaced its module in `sys.modules` and has properties; a `__class__` swap on the module; another thread rebinding the attribute between two reads.
+
+Every other attribute subject gets an **Unsafe** fix, applied only by `--fix --unsafe-fixes`, for a full chain and for the prefix of a partial chain:
+
+- `self.kind`, `obj.kind`: a property or descriptor can return a different value on each read, a model field's first read can run a query, and `self` may be a subclass that adds one.
+- `from django.db import connection` then `connection.vendor`: `connection` is a proxy with `__getattr__`. A `from` import never counts as a plain `import`.
+- `sys.flags.optimize`: the second attribute reads an object of unknown type.
+
+There is no option to make these Safe. A user who wants them applied runs `--fix --unsafe-fixes`, which also enables the other unsafe fixes (KNR002's imported classes, the 3.8 and 3.9 dict dispatch). Ruff's closest rules, PLR1714 and SIM109, are always unsafe for the same reason.
 
 ---
 
@@ -369,6 +403,7 @@ Only real comments count, never text inside a string. Syntax errors are never su
    - A Python harness (`pytest` + `hypothesis`) wraps each fixture chain in a function, runs the original and the knar-fixed version on generated inputs (ints, bools, floats, strings, `None`, enum members, subclasses), and asserts identical results.
    - This catches the `True == 1` and capture-pattern class of bugs automatically.
    - The harness lives in `tests/differential/` and runs on Python 3.10 to 3.14 in CI. The KNR001 dict dispatch tests (`knr001_dispatch_harness.py`, `test_knr001_dispatch_*.py`) also run on 3.8 and 3.9, so the shared code stays importable there. It covers KNR001 and KNR002: `differential_harness.py` holds the shared code, and `knr001_harness.py` and `knr002_harness.py` bind it to each rule's fixture and input strategies. Partial chains (the `partial_*` cases of each fixture) have their own checks in `test_knr001_partial.py` and `test_knr002_partial.py`, with `partial_harness.py` reading each case's fix shape: the prefix becomes `case` arms, the rest stays verbatim under `case _:`, and the fixed function behaves the same on inputs that reach the remainder arms.
+   - Attribute subjects other than the module subset get an Unsafe fix, and the bail-out tests show why: a property that returns a different value on each read makes the naive `match` differ. The `sys.platform` case stays in the "fix keeps behaviour" set. The rebinding `__eq__` cases are tests named after the contract in [What Safe means](#what-safe-means): they show the behaviour differs and that the fix is still Safe, by decision.
    - KNR002's Safe and Unsafe fixes must keep behaviour on generated inputs. The two Unsafe cases that change it by design (`NUMBERS = (int, float)` and `IntOrStr = int | str`) are the bail-out regressions, with a `typing` alias and a shadowed `isinstance`.
 5. **Ecosystem run**: before each release, run `knar check` over a handful of large open-source repos (e.g. Django, CPython's `Lib/`) and review the diff and the timings.
    - The timings are scripted: `uv run scripts/bench.py` fetches the corpora pinned in `tests/bench/corpus.toml` (CPython `Lib/`, and Django at the same commit as `tests/e2e/corpus.toml`) into `$KNAR_BENCH_CACHE` (default `~/.cache/knar-bench`) and times, with `hyperfine` (2 warm-ups, at least 10 runs), `knar check --output-format json` from the release build against two baselines: Ruff `0.17.6` with the closest rules (`--select SIM114,SIM116,PLR1714 --no-cache`) as the speed reference, and knar built from `--baseline-ref` (default `origin/main`; the previous release tag once one exists) exported with `git archive` into the cache (no git worktree) as the regression guard.
@@ -377,7 +412,7 @@ Only real comments count, never text inside a string. Syntax errors are never su
 6. **End-to-end test**: KNR001 and KNR002 over Django at the commit pinned in `tests/e2e/corpus.toml`.
    - It lives in `tests/e2e/` (`test_rules_on_django.py`) and runs locally with `KNAR_E2E=1 pytest tests/e2e` against the release build (`cargo build --release -p knar`, or point `KNAR_BIN` at a binary). In CI it is split in two. The knar checks (everything except Django's suite, `-k 'not django_suite'`) run on every PR and push to `main` (`ci.yml`, job `e2e`). Django's full suite before and after the fix (`-k django_suite`, `e2e-django-suite.yml`) runs on every push to `main`, and on a PR only when it changes a crate's source, the dependency pins, the corpus or the e2e tests.
    - It checks that `knar check` neither crashes nor reports a syntax error CPython accepts, that the findings match the snapshot in `tests/e2e/snapshots/`, that `--diff` equals `--fix`, that every fixed file compiles on the corpus's minimum Python and on 3.14, that only files with a fixable finding change, that a second `--fix` is a no-op, and that Django's full test suite gives the same result before and after the fix.
-   - It also runs `--fix --unsafe-fixes` on a second copy with the same checks. The safe-fixed tree must keep Django's suite result; the unsafe-fixed tree's result is reported, never failing the job.
+   - It also runs `--fix --unsafe-fixes` on a second copy with the same checks. The safe-fixed tree must keep Django's suite result; the unsafe-fixed tree's result is reported, never failing the job. The attribute-subject fixes (`self.*`, `t.token_type`) are in the unsafe-fixed tree only.
    - Re-accept the snapshot with `KNAR_E2E_UPDATE=1`. To bump the corpus, edit the commit in `corpus.toml`, re-accept, and review the snapshot diff.
    - It differs from the ecosystem run: the e2e test is a pass/fail correctness test on one pinned project, run in CI; the ecosystem run is a manual review of diffs and timings over several repositories before a release.
 

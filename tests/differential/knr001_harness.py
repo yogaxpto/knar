@@ -37,6 +37,7 @@ __all__ = [
     "EQ_MODES",
     "FIXTURE",
     "REPO_ROOT",
+    "RULE",
     "Case",
     "EnumRef",
     "Outcome",
@@ -49,10 +50,14 @@ __all__ = [
     "eq_int",
     "eq_str",
     "expect_cases",
+    "fix_lines",
     "fixable_cases",
     "fixed_module",
     "fixed_source",
+    "knar_diagnostics",
+    "knar_fix",
     "materialise",
+    "module_from_source",
     "naive_function",
     "naive_match_source",
     "original_module",
@@ -60,6 +65,7 @@ __all__ = [
     "run_function",
     "safe_fix_lines",
     "shaped_arguments",
+    "unsafe_fix_lines",
     "values",
 ]
 
@@ -108,18 +114,18 @@ def case_for(name: str) -> Case:
     return shared.case_for(RULE, name)
 
 
-def fixed_source() -> str:
-    """Text of a fixture copy after `knar check --fix`.
+def fixed_source(unsafe: bool = False) -> str:
+    """Text of a fixture copy after `knar check --fix` (`--unsafe-fixes` with `unsafe`).
 
     Raises `AssertionError` when knar exits with 2 or stderr contains `error:`.
     """
-    return shared.fixed_source(RULE)
+    return shared.fixed_source(RULE, unsafe)
 
 
-def fixable_cases() -> list[Case]:
+def fixable_cases(unsafe: bool = False) -> list[Case]:
     """The `expect_cases()` whose function source (`ast.get_source_segment`) differs in
-    `fixed_source()`, in file order."""
-    return shared.fixable_cases(RULE)
+    `fixed_source(unsafe)`, in file order."""
+    return shared.fixable_cases(RULE, unsafe)
 
 
 def safe_fix_lines() -> frozenset[int]:
@@ -128,9 +134,36 @@ def safe_fix_lines() -> frozenset[int]:
     return shared.fix_lines(RULE, "safe")
 
 
+def unsafe_fix_lines() -> frozenset[int]:
+    """`location.row` of every KNR001 diagnostic whose `fix.applicability` is `"unsafe"`."""
+    return shared.fix_lines(RULE, "unsafe")
+
+
+def fix_lines(applicability: str) -> frozenset[int]:
+    """Rows whose `fix.applicability` is `"safe"`, `"unsafe"` or `"display-only"`."""
+    return shared.fix_lines(RULE, applicability)
+
+
 def diagnostic_lines() -> frozenset[int]:
     """`location.row` of every KNR001 diagnostic in that json."""
     return shared.diagnostic_lines(RULE)
+
+
+def module_from_source(source: str, name: str) -> types.ModuleType:
+    """Import the module text `source`, written to the harness temp dir, as module `name`."""
+    return shared.module_from_source(RULE, source, name)
+
+
+def knar_fix(source: str, unsafe: bool = False) -> str:
+    """`source` after `knar check --fix [--unsafe-fixes]` on a temp copy."""
+    copy = shared.write_copy(RULE, "inline", source)
+    shared.fix_file(RULE, copy, unsafe)
+    return copy.read_text(encoding="utf-8")
+
+
+def knar_diagnostics(source: str) -> list[dict]:
+    """The KNR001 json diagnostics of `knar check` on a temp copy of the module text `source`."""
+    return list(shared.diagnostics_of(RULE, shared.write_copy(RULE, "inline", source)))
 
 
 def original_module() -> types.ModuleType:
@@ -138,9 +171,10 @@ def original_module() -> types.ModuleType:
     return shared.original_module(RULE)
 
 
-def fixed_module() -> types.ModuleType:
-    """The fixed copy, imported under the module name `knr001_fixed`."""
-    return shared.fixed_module(RULE)
+def fixed_module(unsafe: bool = False) -> types.ModuleType:
+    """The fixed copy, imported under the module name `knr001_fixed` (`knr001_unsafe_fixed` with
+    `unsafe`, after `--unsafe-fixes`)."""
+    return shared.fixed_module(RULE, unsafe)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -304,18 +338,26 @@ def _subject_of(tests: list[ast.expr]) -> ast.expr:
     return operands[counts.most_common(1)[0][0]]
 
 
-def naive_match_source(name: str) -> str:
-    """Source of fixture function `name` (any function, `# ok` ones included) with its first
+def naive_match_source(name: str, source: str | None = None) -> str:
+    """Source of function `name` (any function, `# ok` ones included) with its first
     top-level `if` chain rewritten mechanically into `match`, ignoring every bail-out.
+    `source` is a whole module text, default the fixture.
 
     `x == V` / `V == x` / `x is V` -> `case V`, `x in (a, b)` (tuple, list or set) -> `case a | b`,
     `or` -> `|`, `else` -> `case _:`. Built with `ast` + `ast.unparse` (formatting not kept).
     """
-    return shared.rewrite_first_chain(RULE, name, _subject_of, _test_pattern)
+    return shared.rewrite_first_chain(RULE, name, _subject_of, _test_pattern, source)
 
 
-def naive_function(name: str) -> Callable:
-    """Compile `naive_match_source(name)` and exec it in a namespace whose globals are a copy of
-    `original_module().__dict__`, so `CALLS`, `Color` and `LIMIT` resolve and `run_function` works.
-    A `SyntaxError` from the naive source propagates."""
-    return shared.compile_function(naive_match_source(name), name, original_module())
+def naive_function(name: str, source: str | None = None) -> Callable:
+    """Compile `naive_match_source(name, source)` and exec it in a namespace whose globals are a
+    copy of `original_module().__dict__`, so `CALLS`, `Color` and `LIMIT` resolve and
+    `run_function` works. With `source`, the module text is run in a fresh namespace first and
+    the function is then redefined there. A `SyntaxError` from the naive source propagates."""
+    function_source = naive_match_source(name, source)
+    if source is None:
+        return shared.compile_function(function_source, name, original_module())
+    namespace = {"__name__": "knr001_naive"}
+    exec(compile(source, "<naive module>", "exec"), namespace)  # noqa: S102 - test input
+    exec(compile(function_source, f"<naive {name}>", "exec"), namespace)  # noqa: S102
+    return namespace[name]

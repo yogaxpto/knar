@@ -18,6 +18,8 @@ use knar_python::ast::{BoolOp, Expr, StmtIf};
 use knar_python::text_size::{Ranged, TextRange, TextSize};
 use knar_python::trivia::{CommentRanges, SimpleTokenKind, SimpleTokenizer};
 
+use crate::rules::isinstance_chain::ModuleBindings;
+
 mod dispatch;
 mod fix;
 #[cfg(test)]
@@ -114,6 +116,29 @@ pub(crate) fn dotted_text(expr: &Expr) -> Option<String> {
             Some(format!("{root}.{}", attribute.attr))
         }
         _ => None,
+    }
+}
+
+/// How far the shape of the subject of a chain can be trusted: `match` reads the subject once
+/// where the chain reads it in every arm, which is the same only when the read is a plain lookup
+/// with a stable value.
+///
+/// `Safe` for a plain name, and for `M.a`: exactly one attribute of a name `M` that every binding
+/// of the module binds with a plain `import` (no other binding anywhere, no star import, no
+/// `global M`, no `del M`), because a module attribute is a lookup in the module's `__dict__`.
+/// `Unsafe` for every other attribute chain (`self.kind` may be a property, `sys.flags.optimize`
+/// reads from an object of unknown type) and for an attribute of a name that is never imported.
+/// `subject` is canonical dotted text, as [`dotted_text`] gives it. The caller combines the result
+/// with the verdict of its own arms: the weakest wins.
+pub(crate) fn subject_applicability(subject: &str, bindings: &ModuleBindings) -> Applicability {
+    match subject.split_once('.') {
+        None => Applicability::Safe,
+        Some((module, attribute))
+            if !attribute.contains('.') && bindings.is_only_imported(module) =>
+        {
+            Applicability::Safe
+        }
+        Some(_) => Applicability::Unsafe,
     }
 }
 

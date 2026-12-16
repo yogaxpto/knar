@@ -16,6 +16,7 @@ import numbers
 import sys
 import types
 
+import differential_harness as shared
 import pytest
 from hypothesis import find, settings
 from knr002_harness import (
@@ -38,6 +39,18 @@ from knr002_harness import (
 from test_knr002_bail_outs import UNSAFE_FIXES_THAT_CHANGE_BEHAVIOUR
 
 FIND_SETTINGS = settings(max_examples=3000, derandomize=True, database=None)
+
+# A chain on an attribute of a parameter or of a `from`-imported name, or a two-level chain: Unsafe.
+ATTRIBUTE_SUBJECT_CASES = [
+    "attribute_subject",
+    "deep_attribute_subject",
+    "parenthesised_attribute_subject",
+    "partial_attribute_subject",
+    "from_import_attribute_subject",
+    "nested_module_attribute_subject",
+]
+# `M.a` with `M` bound only by `import`: Safe, and a case without parameters.
+MODULE_ATTRIBUTE_CASES = ["module_attribute_subject", "aliased_module_attribute_subject"]
 
 FIXTURE_CLASSES = [
     "Shape",
@@ -298,6 +311,23 @@ def test_the_unsafe_fixable_cases_include_every_safe_fixable_case():
     assert len(unsafe) > len(safe)
 
 
+@pytest.mark.parametrize("name", ATTRIBUTE_SUBJECT_CASES)
+def test_a_case_on_an_attribute_subject_is_in_the_unsafe_differential_test_only(name):
+    assert name in {case.name for case in fixable_cases(unsafe=True)}
+    assert name not in {case.name for case in fixable_cases()}
+    assert set(case_for(name).chain_lines) <= fix_lines("unsafe")
+    assert name not in UNSAFE_FIXES_THAT_CHANGE_BEHAVIOUR
+
+
+@pytest.mark.parametrize("name", MODULE_ATTRIBUTE_CASES)
+def test_a_case_on_an_imported_module_attribute_is_in_the_safe_differential_test(name):
+    case = case_for(name)
+
+    assert case.params == ()
+    assert name in {case.name for case in fixable_cases()}
+    assert set(case.chain_lines) <= fix_lines("safe")
+
+
 def test_the_functions_whose_unsafe_fix_changes_behaviour_are_unsafe_fixable_only():
     excluded = set(UNSAFE_FIXES_THAT_CHANGE_BEHAVIOUR)
 
@@ -396,6 +426,52 @@ def test_a_fixed_method_is_run_on_the_class_of_its_own_module():
 
 
 # --- Inputs ----------------------------------------------------------------------------------
+
+
+ZERO_ARGUMENT_FIXTURE = """\
+import sys
+
+
+def module_attribute_subject():
+    # expect: KNR002
+    if isinstance(sys.platform, int):
+        return "int"
+    elif isinstance(sys.platform, str):
+        return "str"
+    elif isinstance(sys.platform, (list, tuple)):
+        return "sequence"
+    else:
+        return "other"
+"""
+
+
+def test_a_case_without_parameters_is_run_once_with_no_arguments_before_and_after_the_fix(
+    tmp_path,
+):
+    fixture = tmp_path / "KNR002.py"
+    fixture.write_text(ZERO_ARGUMENT_FIXTURE, encoding="utf-8")
+    rule = shared.RuleFixture(
+        "KNR002",
+        fixture,
+        "knr002_zero_argument",
+        knar_args=("--target-version", "py310"),
+    )
+
+    [case] = shared.expect_cases(rule)
+    [fixable] = shared.fixable_cases(rule)
+    generated = find(
+        shared.arguments_for(rule, case, values()), lambda _: True, settings=FIND_SETTINGS
+    )
+    args = shared.shaped_arguments(rule, case)
+    before = shared.run(shared.original_module(rule), case.name, args)
+    after = shared.run(shared.fixed_module(rule), case.name, args)
+
+    assert case.params == ()
+    assert fixable == case
+    assert generated == ()
+    assert args == ()
+    assert before.returned is not None
+    assert after == before
 
 
 def test_arguments_can_be_generated_for_every_fixable_function():

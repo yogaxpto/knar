@@ -1,11 +1,13 @@
 //! KNR001 `if-chain-to-match`: an `if`/`elif` chain that compares one subject against literals.
 //!
 //! [`analyze`] parses a chain into an [`IfChain`], the shape the fix rewrites into a `match`
-//! statement, and decides whether that rewrite is provably equivalent ([`Verdict::Fixable`]) or
+//! statement, and decides whether that rewrite is equivalent ([`Verdict::Fixable`], under the
+//! assumptions of "What Safe means" in `knar-build-guide.md` §6) or
 //! only worth reporting ([`Verdict::NoFix`]). [`check_if`] is the checker hook that reports it and
-//! attaches the rewrite: a `Safe` fix for a fixable chain, a `DisplayOnly` one for a chain whose
-//! rewrite is exact but not proven equivalent, and none when the text cannot be rewritten
-//! exactly. The arms, the text bail-outs and the `match` text are built by the module
+//! attaches the rewrite: a `Safe` fix for a fixable chain on a plain name or on one attribute of an
+//! imported module, an `Unsafe` one for a fixable chain on any other attribute chain, a
+//! `DisplayOnly` one for a chain whose rewrite is exact but not proven equivalent, and none when
+//! the text cannot be rewritten exactly. The arms, the text bail-outs and the `match` text are built by the module
 //! [`match_chain`], which this rule shares with the other rules that rewrite a chain; what
 //! decides whether the rewrite is equivalent stays here.
 //!
@@ -20,7 +22,9 @@
 //!
 //! The semantics are in `docs/rules/KNR001.md`. The decisions that keep the rewrite correct:
 //! a value that is a bare name is never a pattern (`case LIMIT:` would capture), the subject is a
-//! plain name or attribute chain (so evaluating it once or once per branch is the same), and
+//! plain name or attribute chain, `match` reads it once where the chain reads it per branch, which
+//! is proven the same only for a name and for `M.a` on an imported module (any other attribute
+//! may be a property, so its fix is `Unsafe`; see [`subject_applicability`]), and
 //! `== None/True/False` is reported without a fix (`match` compares those with `is`).
 //!
 //! Two more shapes are reported with a `DisplayOnly` rewrite because `case` does not evaluate
@@ -41,9 +45,10 @@ use knar_python::trivia::CommentRanges;
 
 use crate::checker::Checker;
 use crate::registry::Rule;
+use crate::rules::isinstance_chain::ModuleBindings;
 use crate::rules::match_chain::{
     self, Arm, CasePattern, PatternKind, TextBailOut, conditions, dispatch_fix, dotted_text,
-    flatten_or, match_fix,
+    flatten_or, match_fix, subject_applicability,
 };
 
 mod dict_dispatch;
@@ -232,6 +237,9 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
         check_dispatch(checker, stmt);
         return;
     }
+    let Some(bindings) = checker.module_bindings() else {
+        return;
+    };
     let min_branches = checker.rule_options().if_chain_to_match.min_branches;
     let Some(chain) = analyze_for_match(
         stmt,
@@ -244,7 +252,13 @@ pub(crate) fn check_if(checker: &mut Checker, stmt: &StmtIf) {
     let Some(first_arm) = chain.arms.first() else {
         return;
     };
-    let fix = fix_of(stmt, &chain, checker.source(), checker.comment_ranges());
+    let fix = fix_of(
+        stmt,
+        &chain,
+        bindings,
+        checker.source(),
+        checker.comment_ranges(),
+    );
     let mut message = format!(
         "Convert `if`/`elif` chain on `{}` to `match`",
         chain.subject
@@ -292,15 +306,18 @@ fn check_dispatch(checker: &mut Checker, stmt: &StmtIf) {
 }
 
 /// The rewrite of `stmt` into a `match`, when it is exact: `Safe` for a fixable chain,
-/// `DisplayOnly` for one that is reported without a proven equivalence.
+/// `DisplayOnly` for one that is reported without a proven equivalence. A fixable chain whose
+/// subject is not proven to be read the same way by a `match` (see [`subject_applicability`]) is
+/// `Unsafe`.
 fn fix_of(
     stmt: &StmtIf,
     chain: &IfChain,
+    bindings: &ModuleBindings,
     source: &str,
     comment_ranges: &CommentRanges,
 ) -> Option<Fix> {
     let applicability = match chain.verdict {
-        Verdict::Fixable => Applicability::Safe,
+        Verdict::Fixable => subject_applicability(&chain.subject, bindings),
         Verdict::NoFix(_) => Applicability::DisplayOnly,
     };
     match_fix(
@@ -608,6 +625,9 @@ mod dispatch_tests;
 
 #[cfg(test)]
 mod partial_tests;
+
+#[cfg(test)]
+mod subject_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2295,6 +2315,10 @@ else:
         assert_rewrite(source, Applicability::Safe, expected);
     }
 
+    fn assert_unsafe_rewrite(source: &str, expected: &str) {
+        assert_rewrite(source, Applicability::Unsafe, expected);
+    }
+
     fn assert_display_only_rewrite(source: &str, expected: &str) {
         assert_rewrite(source, Applicability::DisplayOnly, expected);
     }
@@ -2586,7 +2610,7 @@ match x:
     }
 
     #[test]
-    fn a_chain_with_a_subject_attribute_chain_keeps_the_attribute_chain() {
+    fn a_chain_with_a_subject_attribute_chain_keeps_the_attribute_chain_with_an_unsafe_fix() {
         let source = text(
             r#"
 if self.kind == 1:
@@ -2608,7 +2632,7 @@ match self.kind:
         c()
 "#,
         );
-        assert_safe_rewrite(&source, &expected);
+        assert_unsafe_rewrite(&source, &expected);
     }
 
     #[test]
@@ -3810,7 +3834,7 @@ else:
     }
 
     #[test]
-    fn the_fixture_holds_safe_display_only_and_no_fix_diagnostics() {
+    fn the_fixture_holds_safe_unsafe_display_only_and_no_fix_diagnostics() {
         let diagnostics = lint(FIXTURE);
         let messages: Vec<&str> = diagnostics.iter().map(|d| d.message.as_str()).collect();
         assert!(messages.contains(&BASE_MESSAGE));
@@ -3826,6 +3850,7 @@ else:
             .collect();
         for expected in [
             Some(Applicability::Safe),
+            Some(Applicability::Unsafe),
             Some(Applicability::DisplayOnly),
             None,
         ] {
@@ -3834,10 +3859,23 @@ else:
                 "the fixture holds no diagnostic with the fix {expected:?}"
             );
         }
-        assert!(
-            !applicabilities.contains(&Some(Applicability::Unsafe)),
-            "KNR001 has no unsafe fix"
-        );
+        for diagnostic in &diagnostics {
+            let is_unsafe = diagnostic
+                .fix
+                .as_ref()
+                .is_some_and(|fix| fix.applicability() == Applicability::Unsafe);
+            if is_unsafe {
+                let subject = diagnostic
+                    .message
+                    .split_once("chain on `")
+                    .and_then(|(_, rest)| rest.split_once('`'))
+                    .map_or("", |(subject, _)| subject);
+                assert!(
+                    subject.contains('.'),
+                    "an unsafe fix of the fixture is on an attribute subject, got {diagnostic:?}"
+                );
+            }
+        }
     }
 
     // The guards over the fixture: the fixed output re-parses, a second fix changes nothing, and

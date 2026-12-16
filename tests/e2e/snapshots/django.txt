@@ -38,7 +38,7 @@ django/contrib/gis/utils/ogrinfo.py:18:5 KNR002 unsafe
 django/contrib/gis/utils/ogrinspect.py:33:5 KNR002 unsafe
 django/contrib/gis/utils/ogrinspect.py:149:5 KNR002 unsafe
 django/contrib/gis/utils/ogrinspect.py:255:13 KNR001 safe
-django/contrib/humanize/templatetags/humanize.py:199:5 KNR001 safe
+django/contrib/humanize/templatetags/humanize.py:199:5 KNR001 unsafe
 django/core/checks/model_checks.py:169:9 KNR002 unsafe
 django/core/checks/urls.py:85:5 KNR002 safe
 django/core/exceptions.py:166:9 KNR002 safe
@@ -49,7 +49,7 @@ django/core/mail/message.py:308:17 KNR002 unsafe
 django/core/mail/message.py:434:9 KNR002 unsafe
 django/core/mail/message.py:508:17 KNR002 unsafe
 django/core/mail/message.py:530:9 KNR001 safe
-django/core/management/commands/makemessages.py:634:9 KNR001 safe
+django/core/management/commands/makemessages.py:634:9 KNR001 unsafe
 django/core/management/commands/migrate.py:394:13 KNR001 safe
 django/core/serializers/json.py:92:9 KNR002 unsafe
 django/db/backends/base/operations.py:561:9 KNR002 unsafe
@@ -85,7 +85,7 @@ django/db/models/base.py:2506:9 KNR002 unsafe
 django/db/models/expressions.py:1007:9 KNR002 unsafe
 django/db/models/fields/__init__.py:1496:9 KNR002 unsafe
 django/db/models/fields/__init__.py:2633:9 KNR002 unsafe
-django/db/models/fields/json.py:449:9 KNR001 safe
+django/db/models/fields/json.py:449:9 KNR001 unsafe
 django/db/models/fields/related_descriptors.py:1507:17 KNR002 unsafe
 django/db/models/fields/tuple_lookups.py:87:9 KNR002 unsafe
 django/db/models/fields/tuple_lookups.py:120:13 KNR002 unsafe
@@ -95,9 +95,9 @@ django/db/models/sql/query.py:94:9 KNR002 unsafe
 django/db/models/sql/query.py:118:5 KNR002 unsafe
 django/db/models/utils.py:12:9 KNR002 safe
 django/forms/fields.py:849:9 KNR001 display-only
-django/http/request.py:459:9 KNR001 safe
+django/http/request.py:459:9 KNR001 unsafe
 django/http/response.py:56:13 KNR002 safe
-django/tasks/base.py:235:9 KNR001 safe
+django/tasks/base.py:235:9 KNR001 unsafe
 django/template/base.py:546:13 KNR001 safe
 django/template/loader_tags.py:346:9 KNR001 safe
 django/template/response.py:71:9 KNR002 safe
@@ -107,13 +107,13 @@ django/test/utils.py:606:17 KNR001 safe
 django/utils/formats.py:201:5 KNR002 unsafe
 django/utils/formats.py:223:5 KNR002 unsafe
 django/utils/timezone.py:95:5 KNR002 unsafe
-django/utils/translation/template.py:86:13 KNR001 safe
-django/utils/translation/template.py:180:13 KNR001 safe
+django/utils/translation/template.py:86:13 KNR001 unsafe
+django/utils/translation/template.py:180:13 KNR001 unsafe
 django/views/generic/dates.py:227:9 KNR001 display-only
 django/views/i18n.py:189:17 KNR002 safe
 tests/backends/tests.py:321:9 KNR001 safe
-tests/db_functions/test_uuid.py:66:9 KNR001 safe
-tests/db_functions/test_uuid.py:81:9 KNR001 safe
+tests/db_functions/test_uuid.py:66:9 KNR001 unsafe
+tests/db_functions/test_uuid.py:81:9 KNR001 unsafe
 tests/fixtures/tests.py:127:9 KNR001 safe
 tests/forms_tests/field_tests/test_filepathfield.py:12:5 KNR002 safe
 tests/gis_tests/geos_tests/test_geos.py:1283:17 KNR002 unsafe
@@ -121,4 +121,4 @@ tests/gis_tests/geos_tests/test_geos.py:1295:17 KNR002 unsafe
 tests/gis_tests/tests.py:40:13 KNR001 safe
 tests/mail/test_deprecated.py:456:17 KNR001 safe
 tests/mail/tests.py:1457:21 KNR001 safe
-tests/model_forms/models.py:405:9 KNR001 safe
+tests/model_forms/models.py:405:9 KNR001 unsafe

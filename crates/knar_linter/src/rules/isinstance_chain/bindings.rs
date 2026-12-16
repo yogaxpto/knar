@@ -1,4 +1,5 @@
-//! A syntactic census of the names a module binds, the evidence KNR002 weighs its fixes with.
+//! A syntactic census of the names a module binds, the evidence KNR001 and KNR002 weigh their
+//! fixes with.
 //!
 //! The census walks every scope of the module (functions, lambdas, classes and comprehensions
 //! included) and counts, per name, the statements and targets that bind it. It does not resolve
@@ -11,6 +12,11 @@
 //! imports (`import a.b` binds `a`), `def`, `async def` and `class` names, parameters of
 //! functions and lambdas, `global` and `nonlocal` declarations, match captures, type parameters
 //! and `type` aliases. A star import is recorded as such, since it may bind any name.
+//!
+//! The census also tells whether every binding of a name is an alias of a plain `import`
+//! statement (`import M`, `import M.sub`, `import X as M`): see
+//! [`ModuleBindings::is_only_imported`]. `global M` and `del M` count as other bindings, as does
+//! any binding that is not an import alias, so none of them can hide behind an import.
 //!
 //! Builtins patched through the builtins module also bind. A *module reference* is the name
 //! `builtins`, the name `__builtins__` or an alias; a *namespace* is the name `__builtins__`,
@@ -66,6 +72,8 @@ struct Binding {
     count: usize,
     /// Whether the first binding is a plain module-scope `class` statement.
     plain_module_class: bool,
+    /// How many of the bindings are an alias of a plain `import` statement.
+    imports: usize,
 }
 
 /// The names a module binds, and whether it has a star import.
@@ -103,6 +111,19 @@ impl ModuleBindings {
             .is_some_and(|binding| binding.count == 1 && binding.plain_module_class)
     }
 
+    /// Whether `name` is bound, anywhere in the module, only by aliases of plain `import`
+    /// statements (`import M`, `import M.sub`, `import X as M`, `import X.Y as M`), and the module
+    /// has no star import: the name then stands for a module, whatever the scope. A name bound
+    /// by anything else (an assignment, a parameter, a `from ... import`, `global`, `del`, ...),
+    /// or by nothing, is not.
+    pub(crate) fn is_only_imported(&self, name: &str) -> bool {
+        !self.star_import
+            && self
+                .names
+                .get(name)
+                .is_some_and(|binding| binding.count == binding.imports)
+    }
+
     /// Whether the module has a `from ... import *`, which may bind any name.
     pub(crate) fn has_star_import(&self) -> bool {
         self.star_import
@@ -121,6 +142,11 @@ impl ModuleBindings {
         let binding = self.names.entry(name.to_string()).or_default();
         binding.count += 1;
         binding
+    }
+
+    /// Records an alias of a plain `import` statement binding `name`.
+    fn bind_import(&mut self, name: &str) {
+        self.bind(name).imports += 1;
     }
 
     /// Records a `class` statement binding `name`; `plain_module_class` tells whether it is a
@@ -320,7 +346,7 @@ impl<'a> Visitor<'a> for Census {
                         Some(asname) => asname.as_str(),
                         None => alias.name.split('.').next().unwrap_or_default(),
                     };
-                    self.bindings.bind(bound);
+                    self.bindings.bind_import(bound);
                 }
             }
             Stmt::ImportFrom(import) => {

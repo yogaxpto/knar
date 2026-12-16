@@ -83,7 +83,8 @@ fn assert_parses(source: &str) {
 
 /// `source` is reported once, with `message`, on its first header. The fix has the given
 /// applicability, one edit that turns `source` into `expected`, and the result parses. A safe fix
-/// is applied by `fix_source` and the result is stable; any other fix is never applied.
+/// is applied by `fix_source` and the result is stable; an unsafe one only with unsafe fixes; a
+/// display-only one never.
 fn assert_rewrite_with(
     source: &str,
     settings: &LinterSettings,
@@ -125,6 +126,14 @@ fn assert_rewrite_with(
 
     if applicability == Applicability::Safe {
         let result = fix_with(source, settings, false);
+        assert_eq!(result.introduced_syntax_error, None);
+        assert_eq!(result.fixed, 1, "one fix, and the result is stable");
+        assert_eq!(result.source, expected);
+    } else if applicability == Applicability::Unsafe {
+        let result = fix_with(source, settings, false);
+        assert_eq!(result.fixed, 0, "an Unsafe fix is applied only on request");
+        assert_eq!(result.source, source);
+        let result = fix_with(source, settings, true);
         assert_eq!(result.introduced_syntax_error, None);
         assert_eq!(result.fixed, 1, "one fix, and the result is stable");
         assert_eq!(result.source, expected);
@@ -237,7 +246,7 @@ match x:
 }
 
 #[test]
-fn the_message_names_the_subject_of_the_prefix_and_an_attribute_chain_subject() {
+fn the_message_names_the_subject_of_the_prefix_and_an_attribute_chain_subject_with_an_unsafe_fix() {
     let source = text(
         r#"
 if self.kind == 1:
@@ -264,7 +273,7 @@ match self.kind:
         &source,
         &LinterSettings::default(),
         &match_message("self.kind"),
-        Applicability::Safe,
+        Applicability::Unsafe,
         &expected,
     );
 }

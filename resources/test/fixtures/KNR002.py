@@ -12,7 +12,10 @@ six class names only (last section). The section a chain sits in tells which fix
 import builtins
 import collections.abc
 import numbers
+import os.path as osp
+import sys
 from numbers import Number
+from os import path
 
 NUMBERS = (int, float)
 IntOrStr = int | str
@@ -205,36 +208,6 @@ def object_last(value):
         return "object"
 
 
-def attribute_subject(obj):
-    # expect: KNR002
-    if isinstance(obj.kind, int):
-        return "int"
-    elif isinstance(obj.kind, str):
-        return "str"
-    elif isinstance(obj.kind, (list, tuple)):
-        return "sequence"
-
-
-def deep_attribute_subject(obj):
-    # expect: KNR002
-    if isinstance(obj.left.kind, int):
-        return "int"
-    elif isinstance(obj.left.kind, str):
-        return "str"
-    else:
-        return "other"
-
-
-def parenthesised_attribute_subject(obj):
-    # expect: KNR002
-    if isinstance((obj).kind, int):
-        return "int"
-    elif isinstance(obj.kind, str):
-        return "str"
-    elif isinstance((obj.kind), float):
-        return "float"
-
-
 def safe_classes(value):
     # expect: KNR002
     if isinstance(value, Circle):
@@ -419,7 +392,28 @@ def tab_then_spaces_indented_chain(value):
 	    return "other"
 
 
-# Reported, unsafe fix: a name that may not be a class, or that may not exist yet.
+def module_attribute_subject():
+    # expect: KNR002
+    if isinstance(sys.argv, list):
+        return "list"
+    elif isinstance(sys.argv, tuple):
+        return "tuple"
+    elif isinstance(sys.argv, dict):
+        return "dict"
+
+
+def aliased_module_attribute_subject():
+    # expect: KNR002
+    if isinstance(osp.sep, int):
+        return "int"
+    elif isinstance(osp.sep, str):
+        return "str"
+    elif isinstance(osp.sep, bytes):
+        return "bytes"
+
+
+# Reported, unsafe fix: a name that may not be a class, or that may not exist yet, or a subject that is an
+# attribute chain (a property or a descriptor, read again in every arm of the chain, once by `match`).
 
 
 def module_constant_tuple(value):
@@ -601,6 +595,56 @@ def unsafe_chain_nested_in_a_safe_arm(value, other):
         return "str"
     else:
         return "other"
+
+
+def attribute_subject(obj):
+    # expect: KNR002
+    if isinstance(obj.kind, int):
+        return "int"
+    elif isinstance(obj.kind, str):
+        return "str"
+    elif isinstance(obj.kind, (list, tuple)):
+        return "sequence"
+
+
+def deep_attribute_subject(obj):
+    # expect: KNR002
+    if isinstance(obj.left.kind, int):
+        return "int"
+    elif isinstance(obj.left.kind, str):
+        return "str"
+    else:
+        return "other"
+
+
+def parenthesised_attribute_subject(obj):
+    # expect: KNR002
+    if isinstance((obj).kind, int):
+        return "int"
+    elif isinstance(obj.kind, str):
+        return "str"
+    elif isinstance((obj.kind), float):
+        return "float"
+
+
+def from_import_attribute_subject():
+    # expect: KNR002
+    if isinstance(path.sep, int):
+        return "int"
+    elif isinstance(path.sep, str):
+        return "str"
+    elif isinstance(path.sep, bytes):
+        return "bytes"
+
+
+def nested_module_attribute_subject():
+    # expect: KNR002
+    if isinstance(sys.flags.optimize, str):
+        return "str"
+    elif isinstance(sys.flags.optimize, int):
+        return "int"
+    elif isinstance(sys.flags.optimize, float):
+        return "float"
 
 
 # Reported, display-only fix: the rewrite is exact, but the shape is left for review.
@@ -898,18 +942,6 @@ def partial_shadowed_builtin_in_the_rest(value):
         return "frozenset"
 
 
-def partial_attribute_subject(obj):
-    # expect: KNR002
-    if isinstance(obj.kind, int):
-        return "int"
-    elif isinstance(obj.kind, str):
-        return "str"
-    elif obj.kind is None:
-        return "none"
-    else:
-        return "other"
-
-
 def partial_safe_classes(value):
     # expect: KNR002
     if isinstance(value, Circle):
@@ -1021,6 +1053,18 @@ def partial_safe_class_second_in_a_tuple(value):
     elif isinstance(value, str):
         return "str"
     elif value is None:
+        return "none"
+    else:
+        return "other"
+
+
+def partial_attribute_subject(obj):
+    # expect: KNR002
+    if isinstance(obj.kind, int):
+        return "int"
+    elif isinstance(obj.kind, str):
+        return "str"
+    elif obj.kind is None:
         return "none"
     else:
         return "other"
