@@ -101,7 +101,11 @@ impl<'a> Checker<'a> {
 
     /// Walks every statement and expression, calling each enabled rule's hooks.
     pub fn check_module(mut self, module: &ModModule) -> CheckOutcome {
-        if self.rules.contains(&Rule::IsinstanceChainToMatch) {
+        if self
+            .rules
+            .iter()
+            .any(|rule| matches!(rule, Rule::IfChainToMatch | Rule::IsinstanceChainToMatch))
+        {
             self.module_bindings = Some(ModuleBindings::of(module));
         }
         self.visit_body(&module.body);

@@ -74,6 +74,11 @@ def test_the_fixture_has_partial_cases_in_every_section():
     assert len(ALL) == len(SAFE) + len(UNSAFE) + len(DISPLAY_ONLY) + len(NO_FIX)
 
 
+def test_the_partial_chain_on_an_attribute_subject_is_in_the_unsafe_section_not_the_safe_one():
+    assert "partial_attribute_subject" in {case.name for case in UNSAFE}
+    assert "partial_attribute_subject" not in {case.name for case in SAFE}
+
+
 def test_every_partial_case_is_marked_expect():
     expected = {case.name for case in shared.expect_cases(RULE)}
 

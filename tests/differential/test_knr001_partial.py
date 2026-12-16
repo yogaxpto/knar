@@ -28,11 +28,13 @@ from knr001_harness import (
     run,
     safe_fix_lines,
     shaped_arguments,
+    unsafe_fix_lines,
 )
 from knr001_two_arms_harness import MATCH_RULE
 
 ALL = partial.cases_in(RULE)
 SAFE = partial.cases_in(RULE, "safe")
+UNSAFE = partial.cases_in(RULE, "unsafe")
 LEFT_ALONE = partial.cases_in(RULE, "display-only-or-none")
 
 # One predicate per kind of arm that ends the prefix, over the source of a `partial_*` function.
@@ -58,7 +60,14 @@ def source_of(name):
 def test_the_fixture_has_partial_cases_in_every_section():
     assert ALL
     assert SAFE
+    assert UNSAFE
     assert LEFT_ALONE
+    assert len(ALL) == len(SAFE) + len(UNSAFE) + len(LEFT_ALONE)
+
+
+def test_the_partial_chain_on_an_attribute_subject_is_in_the_unsafe_section_not_the_safe_one():
+    assert "partial_attribute_subject" in {case.name for case in UNSAFE}
+    assert "partial_attribute_subject" not in {case.name for case in SAFE}
 
 
 def test_every_partial_case_is_marked_expect():
@@ -84,11 +93,25 @@ def test_every_partial_case_of_the_safe_section_has_a_safe_fix(case):
     assert partial.rows(case) - safe_fix_lines() == frozenset()
 
 
+@pytest.mark.parametrize("case", UNSAFE, ids=lambda case: case.name)
+def test_a_partial_case_of_the_unsafe_section_has_an_unsafe_fix_that_fix_does_not_apply(case):
+    assert partial.rows(case) - unsafe_fix_lines() == frozenset()
+    assert partial.rows(case).isdisjoint(safe_fix_lines())
+    assert case not in fixable_cases()
+
+
 @pytest.mark.parametrize("case", SAFE, ids=lambda case: case.name)
 def test_the_fix_writes_the_prefix_as_case_arms_and_the_rest_verbatim_under_case_underscore(case):
     assert case in fixable_cases(), f"{case.name}: knar did not fix its partial chain"
 
     partial.assert_partial_chain(RULE, case, fixed_source(), min_branches=3)
+
+
+@pytest.mark.parametrize("case", [*SAFE, *UNSAFE], ids=lambda case: case.name)
+def test_the_unsafe_fix_writes_the_same_shape(case):
+    assert case in fixable_cases(unsafe=True), f"{case.name}: knar did not fix its partial chain"
+
+    partial.assert_partial_chain(RULE, case, fixed_source(unsafe=True), min_branches=3)
 
 
 @pytest.mark.parametrize("case", LEFT_ALONE, ids=lambda case: case.name)
@@ -98,11 +121,12 @@ def test_a_partial_case_whose_text_cannot_be_moved_safely_gets_no_edit(case):
     assert case not in shared.fixable_cases(RULE, unsafe=True)
 
 
-def test_a_second_fix_changes_nothing():
-    fixed = shared.fixed_source(RULE)
+@pytest.mark.parametrize("unsafe", [False, True], ids=["fix", "unsafe_fixes"])
+def test_a_second_fix_changes_nothing(unsafe):
+    fixed = shared.fixed_source(RULE, unsafe)
     copy = shared.write_copy(RULE, "refix", fixed)
 
-    shared.fix_file(RULE, copy)
+    shared.fix_file(RULE, copy, unsafe)
 
     assert copy.read_text(encoding="utf-8") == fixed
 
@@ -130,6 +154,33 @@ def test_the_fixed_function_does_what_the_original_did_for_every_literal_its_cha
 
         before = run(original_module(), case.name, args)
         after = run(fixed_module(), case.name, args)
+
+        assert after == before, f"{case.name}{leaves!r}"
+
+
+@pytest.mark.parametrize("case", [*SAFE, *UNSAFE], ids=lambda case: case.name)
+@given(data=st.data())
+def test_the_unsafe_fixed_function_does_what_the_original_did_on_generated_inputs(case, data):
+    assert case in fixable_cases(unsafe=True), f"{case.name}: knar did not fix its partial chain"
+    args = data.draw(arguments_for(case))
+
+    before = run(original_module(), case.name, args)
+    after = run(fixed_module(unsafe=True), case.name, args)
+
+    assert after == before
+
+
+@pytest.mark.parametrize("case", [*SAFE, *UNSAFE], ids=lambda case: case.name)
+def test_the_unsafe_fixed_function_does_what_the_original_did_for_every_literal_it_compares(case):
+    assert case in fixable_cases(unsafe=True), f"{case.name}: knar did not fix its partial chain"
+    literals = chain_values(case)
+    assert literals, f"{case.name}: no literal found in its chains, so no arm would be reached"
+
+    for leaves in product(literals, repeat=len(case.params)):
+        args = shaped_arguments(case, *leaves)
+
+        before = run(original_module(), case.name, args)
+        after = run(fixed_module(unsafe=True), case.name, args)
 
         assert after == before, f"{case.name}{leaves!r}"
 

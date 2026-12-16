@@ -10,6 +10,7 @@ import io
 import math
 import types
 
+import differential_harness as shared
 import pytest
 from hypothesis import find, settings
 from knr001_harness import (
@@ -17,6 +18,7 @@ from knr001_harness import (
     EnumRef,
     _fixture_lines,
     arguments_for,
+    case_for,
     diagnostic_lines,
     expect_cases,
     fixable_cases,
@@ -26,10 +28,22 @@ from knr001_harness import (
     run,
     run_function,
     safe_fix_lines,
+    unsafe_fix_lines,
     values,
 )
 
 FIND_SETTINGS = settings(max_examples=3000, derandomize=True, database=None)
+
+# A chain on an attribute of a parameter or of a `from`-imported name or a two-level chain: Unsafe.
+ATTRIBUTE_SUBJECT_CASES = [
+    "attribute_subject",
+    "deep_attribute_subject",
+    "partial_attribute_subject",
+    "from_import_attribute_subject",
+    "nested_module_attribute_subject",
+]
+# `M.a` with `M` bound only by `import`: Safe, and a case without parameters.
+MODULE_ATTRIBUTE_CASES = ["module_attribute_subject", "aliased_module_attribute_subject"]
 
 
 def is_exact(value, kind):
@@ -94,8 +108,42 @@ def test_every_function_knar_fixes_with_a_safe_fix_is_in_the_differential_test()
     assert {case.name for case in fixable_cases()} == expected
 
 
+def test_every_function_knar_fixes_with_an_unsafe_fix_is_in_the_unsafe_differential_test():
+    expected = {
+        case.name for case in expect_cases() if unsafe_fix_lines().intersection(case.chain_lines)
+    }
+
+    assert expected
+    assert expected <= {case.name for case in fixable_cases(unsafe=True)}
+
+
+def test_the_unsafe_fixable_cases_include_every_safe_fixable_case():
+    safe = {case.name for case in fixable_cases()}
+    unsafe = {case.name for case in fixable_cases(unsafe=True)}
+
+    assert safe <= unsafe
+    assert len(unsafe) > len(safe)
+
+
+@pytest.mark.parametrize("name", ATTRIBUTE_SUBJECT_CASES)
+def test_a_case_on_an_attribute_subject_is_in_the_unsafe_differential_test_only(name):
+    assert name in {case.name for case in fixable_cases(unsafe=True)}
+    assert name not in {case.name for case in fixable_cases()}
+    assert set(case_for(name).chain_lines) <= unsafe_fix_lines()
+
+
+@pytest.mark.parametrize("name", MODULE_ATTRIBUTE_CASES)
+def test_a_case_on_an_imported_module_attribute_is_in_the_safe_differential_test(name):
+    case = case_for(name)
+
+    assert case.params == ()
+    assert name in {case.name for case in fixable_cases()}
+    assert set(case.chain_lines) <= safe_fix_lines()
+
+
 def test_the_differential_test_has_functions_to_run():
     assert fixable_cases()
+    assert fixable_cases(unsafe=True)
 
 
 def test_every_reported_chain_line_of_the_fixture_is_a_diagnostic_of_knar():
@@ -124,9 +172,64 @@ def test_the_differential_test_is_parametrised_over_exactly_the_fixable_cases():
     assert cases_run == [fixable_cases(), fixable_cases()]
 
 
+def test_the_unsafe_differential_test_is_parametrised_over_exactly_the_unsafe_fixable_cases():
+    module = importlib.import_module("test_knr001_fix_keeps_behaviour")
+    cases_run = []
+    for test in (
+        module.test_the_unsafe_fixed_function_does_what_the_original_did_on_generated_inputs,
+        module.test_the_unsafe_fixed_function_does_what_the_original_did_for_every_literal_its_chains_compare,
+    ):
+        marks = [mark for mark in test.pytestmark if mark.name == "parametrize"]
+        assert len(marks) == 1
+        cases_run.append(list(marks[0].args[1]))
+
+    assert cases_run == [fixable_cases(unsafe=True), fixable_cases(unsafe=True)]
+
+
+ZERO_ARGUMENT_FIXTURE = """\
+import sys
+
+
+def module_attribute_subject():
+    # expect: KNR001
+    if sys.platform == "a":
+        return "first"
+    elif sys.platform == "b":
+        return "second"
+    elif sys.platform in ("c", "d"):
+        return "third"
+    else:
+        return "other"
+"""
+
+
+def test_a_case_without_parameters_is_run_once_with_no_arguments_before_and_after_the_fix(
+    tmp_path,
+):
+    fixture = tmp_path / "KNR001.py"
+    fixture.write_text(ZERO_ARGUMENT_FIXTURE, encoding="utf-8")
+    rule = shared.RuleFixture("KNR001", fixture, "knr001_zero_argument")
+
+    [case] = shared.expect_cases(rule)
+    [fixable] = shared.fixable_cases(rule)
+    generated = find(
+        shared.arguments_for(rule, case, values()), lambda _: True, settings=FIND_SETTINGS
+    )
+    args = shared.shaped_arguments(rule, case)
+    before = shared.run(shared.original_module(rule), case.name, args)
+    after = shared.run(shared.fixed_module(rule), case.name, args)
+
+    assert case.params == ()
+    assert fixable == case
+    assert generated == ()
+    assert args == ()
+    assert before.returned is not None
+    assert after == before
+
+
 def test_arguments_can_be_generated_for_every_fixable_function():
     failures = {}
-    for case in fixable_cases():
+    for case in fixable_cases(unsafe=True):
         try:
             args = find(arguments_for(case), lambda _: True, settings=FIND_SETTINGS)
         except ValueError as error:

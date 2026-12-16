@@ -6,7 +6,10 @@ Every case is a top-level function; its arms return distinct values.
 """
 
 import enum
+import os.path as osp
+import sys
 import types
+from os import path
 
 CALLS = []
 ITEMS = [1, 2, 3]
@@ -199,26 +202,6 @@ def flipped_comparisons(status):
         return "red"
     elif -2.5 == status:
         return "minus two and a half"
-
-
-def attribute_subject(obj):
-    # expect: KNR001
-    if obj.kind == "a":
-        return "first"
-    elif obj.kind == "b":
-        return "second"
-    elif obj.kind in ("c", "d"):
-        return "third"
-
-
-def deep_attribute_subject(obj):
-    # expect: KNR001
-    if obj.left.kind == 1:
-        return "one"
-    elif obj.left.kind == 2:
-        return "two"
-    elif obj.left.kind == 3:
-        return "three"
 
 
 def three_arms_with_else(status):
@@ -1143,6 +1126,76 @@ def parenthesised_dotted_values(status):
         return "other"
 
 
+# Reported, safe fix: an attribute of an imported module. `sys` and `osp` are bound by `import` only.
+
+
+def module_attribute_subject():
+    # expect: KNR001
+    if sys.platform == "linux":
+        return "linux"
+    elif sys.platform == "darwin":
+        return "mac"
+    elif sys.platform == "win32":
+        return "windows"
+    else:
+        return "other"
+
+
+def aliased_module_attribute_subject():
+    # expect: KNR001
+    if osp.sep == "/":
+        return "slash"
+    elif osp.sep == "\\":
+        return "backslash"
+    elif osp.sep in (":", ";"):
+        return "other separator"
+
+
+# Reported, unsafe fix: a subject that is an attribute chain. An attribute may be a property or a
+# descriptor, and `match` reads it once where the chain reads it again in every arm. Only one attribute
+# of a module bound by `import` only is proven.
+
+
+def attribute_subject(obj):
+    # expect: KNR001
+    if obj.kind == "a":
+        return "first"
+    elif obj.kind == "b":
+        return "second"
+    elif obj.kind in ("c", "d"):
+        return "third"
+
+
+def deep_attribute_subject(obj):
+    # expect: KNR001
+    if obj.left.kind == 1:
+        return "one"
+    elif obj.left.kind == 2:
+        return "two"
+    elif obj.left.kind == 3:
+        return "three"
+
+
+def from_import_attribute_subject():
+    # expect: KNR001
+    if path.sep == "/":
+        return "slash"
+    elif path.sep == "\\":
+        return "backslash"
+    elif path.sep in (":", ";"):
+        return "other separator"
+
+
+def nested_module_attribute_subject():
+    # expect: KNR001
+    if sys.flags.optimize == 0:
+        return "none"
+    elif sys.flags.optimize == 1:
+        return "one"
+    elif sys.flags.optimize == 2:
+        return "two"
+
+
 # Reported, safe fix: partial chains. The first arms fit; they become `case` arms and the rest of the
 # chain, from the first arm that does not fit, goes verbatim under `case _:`.
 
@@ -1481,18 +1534,6 @@ def partial_comments_in_the_remainder(status):
         return "other"
 
 
-def partial_attribute_subject(obj):
-    # expect: KNR001
-    if obj.kind == "a":
-        return "first"
-    elif obj.kind == "b":
-        return "second"
-    elif obj.kind == LIMIT:
-        return "limit"
-    else:
-        return "other"
-
-
 def partial_chain_inside_a_for(items):
     results = []
     for status in items:
@@ -1506,6 +1547,21 @@ def partial_chain_inside_a_for(items):
         else:
             results.append("other")
     return results
+
+
+# Reported, unsafe fix: partial chains whose prefix subject is an attribute chain.
+
+
+def partial_attribute_subject(obj):
+    # expect: KNR001
+    if obj.kind == "a":
+        return "first"
+    elif obj.kind == "b":
+        return "second"
+    elif obj.kind == LIMIT:
+        return "limit"
+    else:
+        return "other"
 
 
 # Reported, display-only fix or no fix: partial chains whose prefix repeats a value, or whose text

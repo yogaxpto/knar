@@ -26,8 +26,10 @@
 //!   tested, and so does a `case`, but a tuple looks every item up before the check while
 //!   `case A() | B():` looks `B` up only when `A()` failed. A safe class after the first item of
 //!   a tuple is `Unsafe` (a builtin is always bound, so it cannot differ);
-//! - the subject is a name or attribute chain, which `match` evaluates once and the chain once
-//!   per arm, the same assumption KNR001 makes.
+//! - the subject is read as often as before: `match` evaluates it once and the chain once per
+//!   arm, so only a plain name, or one attribute of a module that every binding of the module
+//!   imports (see [`subject_applicability`]), is proven; any other attribute chain may be a
+//!   property and is `Unsafe`.
 //!
 //! Text problems rank apart from equivalence: a rewrite that is not exact (a comment in a header,
 //! a multi-line string in a body) is reported without a fix, and one that is exact but moves
@@ -42,6 +44,7 @@ use crate::checker::Checker;
 use crate::registry::Rule;
 use crate::rules::match_chain::{
     self, CasePattern, PatternKind, TextBailOut, conditions, dotted_text, flatten_or, match_fix,
+    subject_applicability,
 };
 
 mod bindings;
@@ -130,7 +133,8 @@ fn analyze(
     let (arms, bail_out) = match_chain::arms(stmt, chain.patterns, source, comment_ranges)?;
     let first_arm = arms.first()?;
 
-    let applicability = applicability(&chain.classes, bindings, bail_out);
+    let applicability = applicability(&chain.classes, bindings, bail_out)
+        .max(subject_applicability(&chain.subject, bindings));
     let fix: Option<Fix> = match_fix(
         stmt,
         &chain.subject,
@@ -244,7 +248,8 @@ fn isinstance_call(expr: &Expr) -> Option<(&Expr, &Expr)> {
 
 /// How far the rewrite can be trusted: `DisplayOnly` when the name `isinstance` is bound in the
 /// module or the text moves a line continuation or a body on a header line, `Unsafe` when a class
-/// is not proven to be one (or a star import may have rebound a name), `Safe` otherwise.
+/// is not proven to be one (or a star import may have rebound a name), `Safe` otherwise. The
+/// subject of the chain is weighed apart, by [`subject_applicability`].
 fn applicability(
     classes: &[ClassRef],
     bindings: &ModuleBindings,
@@ -279,3 +284,6 @@ fn is_proven_class(class: &ClassRef, bindings: &ModuleBindings) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod subject_tests;

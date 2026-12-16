@@ -944,7 +944,7 @@ match obj.kind:
         c()
 "#,
     );
-    assert_safe_rewrite(&source, &expected);
+    assert_unsafe_rewrite(&source, &expected);
 }
 
 #[test]
@@ -970,7 +970,7 @@ match obj.kind:
         c()
 "#,
     );
-    assert_safe_rewrite(&source, &expected);
+    assert_unsafe_rewrite(&source, &expected);
 }
 
 #[test]
@@ -4034,7 +4034,7 @@ match obj.kind:
             c()
 "#,
     );
-    assert_safe_rewrite(&source, &expected);
+    assert_unsafe_rewrite(&source, &expected);
 }
 
 #[test]
