@@ -4,3 +4,7 @@ __pycache__/
 *.so
 .hypothesis/
 .pytest_cache/
+# macOS Finder metadata
+.DS_Store
+# knar has no Python dependencies to lock; `uv run`/`uv sync` in the repo root writes a stub
+uv.lock
